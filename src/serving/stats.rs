@@ -14,8 +14,11 @@ pub(crate) struct ModelStats {
     pub total_predictions: AtomicU64,
     /// Current number of items waiting in the dispatch queue.
     pub queue_depth: AtomicU32,
+    pub active_admissions: AtomicU32,
     /// Windowed timing samples for the heartbeat telemetry summary.
     pub telemetry: TelemetryWindow,
+    /// Native/model-aware per-request rates; kept separate from legacy timing.
+    pub performance: super::performance::PerformanceWindow,
     /// Model load duration in microseconds: predictor creation only, with
     /// every resource already on disk.
     load_time_us: AtomicU64,
@@ -37,7 +40,9 @@ impl ModelStats {
         Self {
             total_predictions: AtomicU64::new(0),
             queue_depth: AtomicU32::new(0),
+            active_admissions: AtomicU32::new(0),
             telemetry: TelemetryWindow::new(),
+            performance: super::performance::PerformanceWindow::default(),
             load_time_us: AtomicU64::new(0),
             download_time_ns: AtomicU64::new(0),
             latency_sum_us: AtomicU64::new(0),

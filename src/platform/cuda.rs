@@ -4,9 +4,9 @@
 */
 
 //! NVIDIA: NVML for device metrics (one handle for the process lifetime),
-//! libcuda for the driver warm.
+//! the node image's CUDA runtime for startup validation and context warmup.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, CStr};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use libloading::{Library, Symbol};
@@ -19,11 +19,8 @@ use super::platform::{DeviceMetrics, Platform, WarmReport};
 
 pub(crate) struct Cuda {
     nvml: Nvml,
-    /// Set by `warm`; holding the library keeps libcuda (and the ~250 MB
-    /// of driver libraries it pulls in) mapped so their pages stay
-    /// resident, and the retained primary contexts are the ones every
-    /// engine's first `cudaSetDevice` would otherwise create.
-    driver: OnceLock<Library>,
+    /// Keep the validated runtime and its primary contexts alive for engines.
+    runtime: OnceLock<Library>,
 }
 
 impl Cuda {
@@ -32,7 +29,7 @@ impl Cuda {
     /// driver.
     pub(crate) fn probe() -> Option<Self> {
         match init_nvml() {
-            Ok(nvml) => Some(Self { nvml, driver: OnceLock::new() }),
+            Ok(nvml) => Some(Self { nvml, runtime: OnceLock::new() }),
             Err(e) => {
                 tracing::debug!(error = %e, "NVML unavailable; not an NVIDIA host");
                 None
@@ -48,38 +45,63 @@ impl Platform for Cuda {
     }
 
     fn warm(&self) -> Result<Option<WarmReport>, String> {
-        if self.driver.get().is_some() {
+        if self.runtime.get().is_some() {
             return Ok(None);
         }
-        // SAFETY: libcuda.so.1 is the NVIDIA driver's user-space library;
-        // loading it runs only its constructors, which is how every CUDA
-        // process starts.
-        let lib = unsafe { Library::new("libcuda.so.1") }.map_err(|e| e.to_string())?;
-        // SAFETY: the symbol signatures match the CUDA driver API
-        // (cuda.h); all out-pointers are valid for the duration of the
-        // call.
+        // The fleet's NVIDIA images and predictors use CUDA 13. NVML and
+        // cuInit alone can succeed on a host too old for that runtime.
+        // Keep this SONAME aligned with the CUDA major in the node image.
+        let host_driver = self.nvml.sys_driver_version().unwrap_or_else(|_| "unknown".into());
+        // SAFETY: the node image supplies the CUDA runtime; signatures below
+        // match cuda_runtime_api.h, and the library outlives every symbol call.
+        let lib = unsafe { Library::new("libcudart.so.13") }
+            .map_err(|e| format!("Cannot load CUDA 13 runtime (host driver {host_driver}): {e}"))?;
         let devices = unsafe {
-            let cu_init: Symbol<unsafe extern "C" fn(u32) -> c_int> =
-                lib.get(b"cuInit\0").map_err(|e| e.to_string())?;
+            let runtime_version: Symbol<unsafe extern "C" fn(*mut c_int) -> c_int> =
+                lib.get(b"cudaRuntimeGetVersion\0").map_err(|e| e.to_string())?;
+            let driver_version: Symbol<unsafe extern "C" fn(*mut c_int) -> c_int> =
+                lib.get(b"cudaDriverGetVersion\0").map_err(|e| e.to_string())?;
             let device_count: Symbol<unsafe extern "C" fn(*mut c_int) -> c_int> =
-                lib.get(b"cuDeviceGetCount\0").map_err(|e| e.to_string())?;
-            let device_get: Symbol<unsafe extern "C" fn(*mut c_int, c_int) -> c_int> =
-                lib.get(b"cuDeviceGet\0").map_err(|e| e.to_string())?;
-            let ctx_retain: Symbol<unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int> =
-                lib.get(b"cuDevicePrimaryCtxRetain\0").map_err(|e| e.to_string())?;
-            check(cu_init(0), "cuInit")?;
+                lib.get(b"cudaGetDeviceCount\0").map_err(|e| e.to_string())?;
+            let set_device: Symbol<unsafe extern "C" fn(c_int) -> c_int> =
+                lib.get(b"cudaSetDevice\0").map_err(|e| e.to_string())?;
+            let error_name: Symbol<unsafe extern "C" fn(c_int) -> *const c_char> =
+                lib.get(b"cudaGetErrorName\0").map_err(|e| e.to_string())?;
+            let error_string: Symbol<unsafe extern "C" fn(c_int) -> *const c_char> =
+                lib.get(b"cudaGetErrorString\0").map_err(|e| e.to_string())?;
+            let mut runtime = 0;
+            let mut driver = 0;
+            let runtime_status = runtime_version(&mut runtime);
+            // Informational: a forward-compatibility library may advertise a
+            // newer API even when initialization fails against the kernel.
+            let _ = driver_version(&mut driver);
+            let versions = format!("host driver {host_driver}, CUDA runtime {}.{}, driver API {}.{}",
+                runtime / 1000, runtime % 1000 / 10, driver / 1000, driver % 1000 / 10);
+            let check = |code: c_int, what: &str| -> Result<(), String> {
+                if code == 0 { return Ok(()); }
+                let text = |ptr: *const c_char| {
+                    if ptr.is_null() { "unknown".into() }
+                    else { CStr::from_ptr(ptr).to_string_lossy().into_owned() }
+                };
+                Err(format!("{what}: {} ({code}): {} ({versions})",
+                    text(error_name(code)), text(error_string(code))))
+            };
+            check(runtime_status, "cudaRuntimeGetVersion")?;
             let mut count: c_int = 0;
-            check(device_count(&mut count), "cuDeviceGetCount")?;
-            for index in 0..count {
-                let mut device: c_int = 0;
-                check(device_get(&mut device, index), "cuDeviceGet")?;
-                let mut ctx: *mut c_void = std::ptr::null_mut();
-                // Never released on purpose: see `driver` doc.
-                check(ctx_retain(&mut ctx, device), "cuDevicePrimaryCtxRetain")?;
+            check(device_count(&mut count), "cudaGetDeviceCount")?;
+            if count <= 0 {
+                return Err(format!("CUDA runtime exposes no usable GPUs ({versions})"));
             }
-            count.max(0) as usize
+            for index in 0..count {
+                // Since CUDA 12, cudaSetDevice initializes this device's
+                // runtime and primary context. No kernels or model loads.
+                check(set_device(index), &format!("cudaSetDevice({index})"))?;
+            }
+            tracing::info!(runtime_version = runtime, driver_api_version = driver,
+                host_driver, devices = count, "CUDA startup validation passed");
+            count as usize
         };
-        let _ = self.driver.set(lib);
+        let _ = self.runtime.set(lib);
         Ok(Some(WarmReport { devices }))
     }
 
@@ -127,17 +149,6 @@ impl Platform for Cuda {
             total += mem.used / (1024 * 1024);
         }
         Some(total)
-    }
-}
-
-fn check(
-    code: c_int,
-    what: &str
-) -> Result<(), String> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("{what} returned CUDA error {code}"))
     }
 }
 

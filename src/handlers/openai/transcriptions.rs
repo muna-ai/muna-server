@@ -72,6 +72,7 @@ pub(crate) async fn transcriptions(
             .await
     })
     .await?;
+    model.stats.performance.unary("/v1/audio/transcriptions", &serde_json::json!({"usage": &response.usage}), dispatched.elapsed());
     model.stats.telemetry.record(PredictionSample {
         at: Instant::now(),
         queue_wait,

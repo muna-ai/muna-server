@@ -89,6 +89,8 @@ pub(crate) struct AppState {
     pub devices: DeviceStore,
     /// Per-tag lease policy; see [`PolicyStore`].
     pub policies: PolicyStore,
+    pub scheduling: Arc<DashMap<String, crate::control::protocol::Scheduling>>,
+    pub optimizer_reports: Arc<DashMap<String, crate::serving::optimizer::ControllerReport>>,
     /// In-process wakeups (state transitions -> heartbeat, ...).
     pub notifications: Arc<NotificationCenter>,
     /// Durable completion events, present only on managed nodes.
@@ -187,6 +189,8 @@ impl AppState {
             keys,
             devices,
             policies,
+            scheduling: Arc::new(DashMap::new()),
+            optimizer_reports: Arc::new(DashMap::new()),
             notifications,
             load_events,
             platform,

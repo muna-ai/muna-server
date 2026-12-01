@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8};
 use axum::body::Body;
 use axum::extract::{Path as RoutePath, State as RouteState};
 use axum::http::{HeaderMap, Response, StatusCode};
+use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
@@ -48,6 +49,7 @@ struct Request {
     start: u64,
     end: u64,
     probe: bool,
+    validator: Option<String>,
 }
 
 struct Origin {
@@ -226,6 +228,7 @@ async fn serve(
         start: start as u64,
         end: end as u64,
         probe,
+        validator: headers.get("if-range").and_then(|value| value.to_str().ok()).map(str::to_string),
     });
     if !probe {
         if let Some(gate) = &resource.gate {
@@ -234,6 +237,29 @@ async fn serve(
     }
     if mode == 9 && !probe {
         return Response::builder().status(503).body(Body::empty()).unwrap();
+    }
+    // Fail a range in the second batch once, after an earlier batch has been
+    // written. Other simultaneous ranges still succeed normally.
+    if matches!(mode, 10 | 11) && start == 8 && !probe &&
+        resource.mode.compare_exchange(mode, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        if mode == 10 {
+            return Response::builder().status(503).body(Body::empty()).unwrap();
+        }
+        let chunks = futures_util::stream::iter([
+            Ok(bytes::Bytes::copy_from_slice(&resource.bytes[start..start + 1])),
+            Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "fixture connection dropped")),
+        ]).then(|chunk| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            chunk
+        });
+        return Response::builder().status(206)
+            .header("etag", "\"fixture-v1\"")
+            .header("content-range", format!("bytes {start}-{end}/{total}"))
+            .header("content-length", (end - start + 1).to_string())
+            .body(Body::from_stream(chunks)).unwrap();
+    }
+    if mode == 13 && !probe {
+        return Response::builder().status(403).body(Body::empty()).unwrap();
     }
     if total == 0 {
         return Response::builder()
@@ -275,7 +301,7 @@ async fn serve(
     };
     let mut builder = Response::builder()
         .status(StatusCode::PARTIAL_CONTENT)
-        .header("etag", "\"fixture-v1\"");
+        .header("etag", if mode == 12 && !probe { "\"fixture-v2\"" } else { "\"fixture-v1\"" });
     if mode != 8 || probe {
         builder = builder.header(
             "content-range",

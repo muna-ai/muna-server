@@ -47,7 +47,7 @@ pub(crate) enum CacheState {
 /// Resource queue priority for this model's preparation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CachePriority {
-    /// Process-tier resources take precedence over queued prefetch files.
+    /// Inference-driven preparation takes precedence, including disk goals.
     Immediate,
     /// A deployment is waiting for its first disk-ready copy.
     Deployment,

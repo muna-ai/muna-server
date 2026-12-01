@@ -205,6 +205,15 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
     // descriptor exactly (absent clears), since both are per-beat goals.
     for descriptor in &reconcile.models {
         let tag = &descriptor.tag;
+        if let Some(setting) = &descriptor.scheduling {
+            if setting.validate() {
+                state.scheduling.entry(tag.clone()).and_modify(|current| {
+                    if setting.revision > current.revision { *current = setting.clone(); }
+                }).or_insert_with(|| setting.clone());
+            } else {
+                tracing::warn!(%tag, "ignoring invalid scheduling descriptor");
+            }
+        }
         if let Some(key) = &descriptor.key {
             state.keys.insert(tag.clone(), key.clone());
         } else {
@@ -221,7 +230,7 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
             state.policies.remove(tag);
         }
     }
-    for descriptor in process_first(&reconcile.models) {
+    for descriptor in urgent_first(&reconcile.models) {
         if state.shutdown.is_cancelled() {
             return;
         }
@@ -288,9 +297,7 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
                 if state.shutdown.is_cancelled() {
                     return;
                 }
-                state.cache.ensure_cached(tag, if descriptor.deployment_pending {
-                    CachePriority::Deployment
-                } else { CachePriority::Prefetch });
+                state.cache.ensure_cached(tag, cache_priority(descriptor));
             }
             Residency::None => {
                 // Retirement only drops logical residency. Content-addressed
@@ -320,16 +327,26 @@ fn valid_devices(devices: Option<&[u32]>) -> bool {
         devices.iter().copied().collect::<std::collections::HashSet<_>>().len() == devices.len()
 }
 
-/// Order directives so `process` goals are applied before the rest.
+/// Apply inference-driven goals before deployment and background preparation.
 ///
-/// Warming promotes the tag's resource queue priority synchronously, before
-/// disk-tier preparations are scheduled later in this reconcile pass.
+/// Queue promotion is synchronous, before lower-priority preparations are
+/// scheduled later in this reconcile pass.
 /// Stable within each group.
-fn process_first(models: &[ModelDescriptor]) -> impl Iterator<Item = &ModelDescriptor> {
-    let (process, rest): (Vec<_>, Vec<_>) = models
+fn urgent_first(models: &[ModelDescriptor]) -> impl Iterator<Item = &ModelDescriptor> {
+    let (urgent, rest): (Vec<_>, Vec<_>) = models
         .iter()
-        .partition(|descriptor| matches!(descriptor.residency, Residency::Process));
-    process.into_iter().chain(rest)
+        .partition(|descriptor| cache_priority(descriptor) == CachePriority::Immediate);
+    urgent.into_iter().chain(rest)
+}
+
+fn cache_priority(descriptor: &ModelDescriptor) -> CachePriority {
+    if descriptor.residency == Residency::Process || descriptor.inference_pending {
+        CachePriority::Immediate
+    } else if descriptor.deployment_pending {
+        CachePriority::Deployment
+    } else {
+        CachePriority::Prefetch
+    }
 }
 
 #[cfg(test)]
@@ -338,8 +355,10 @@ mod tests {
 
     fn descriptor(tag: &str, residency: Residency) -> ModelDescriptor {
         ModelDescriptor {
+            scheduling: None,
             tag: tag.to_string(),
             residency,
+            inference_pending: false,
             deployment_pending: false,
             key: None,
             devices: None,
@@ -358,8 +377,26 @@ mod tests {
             descriptor("@a/old", Residency::None),
             descriptor("@a/qwen", Residency::Process),
         ];
-        let tags: Vec<&str> = process_first(&models).map(|d| d.tag.as_str()).collect();
+        let tags: Vec<&str> = urgent_first(&models).map(|d| d.tag.as_str()).collect();
         assert_eq!(tags, vec!["@a/gemma", "@a/qwen", "@a/flux", "@a/old"]);
+    }
+
+    #[test]
+    fn inference_demand_promotes_disk_downloads_without_process_residency() {
+        let mut model = descriptor("@a/downloading", Residency::Disk);
+        model.deployment_pending = true;
+        assert_eq!(cache_priority(&model), CachePriority::Deployment);
+        model.inference_pending = true;
+        assert_eq!(cache_priority(&model), CachePriority::Immediate);
+        assert!(matches!(model.residency, Residency::Disk));
+        assert!(model.devices.is_none());
+        let models = [descriptor("@a/background", Residency::Disk), model];
+        assert_eq!(urgent_first(&models).next().unwrap().tag, "@a/downloading");
+        let mut model = models[1].clone();
+        model.inference_pending = false;
+        assert_eq!(cache_priority(&model), CachePriority::Deployment);
+        model.deployment_pending = false;
+        assert_eq!(cache_priority(&model), CachePriority::Prefetch);
     }
     #[test]
     fn process_devices_must_be_explicit_and_distinct() {

@@ -87,6 +87,7 @@ pub(crate) async fn image_generations(
     })
     .await?;
     let images = response.data.as_ref().map_or(0, |data| data.len()) as u32;
+    model.stats.performance.unary("/v1/images/generations", &serde_json::json!({"data": vec![serde_json::Value::Null; images as usize]}), dispatched.elapsed());
     model.stats.telemetry.record(PredictionSample {
         at: Instant::now(),
         queue_wait,

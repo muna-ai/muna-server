@@ -1,5 +1,8 @@
 ## 0.0.39
-*INCOMPLETE*
++ Added CUDA runtime startup validation, reporting fatal GPU initialization failures to the control plane before exiting.
++ Fixed inflated VRAM accounting when models initialize concurrently on overlapping GPUs.
++ Prioritized resource downloads for pending inference requests, including models still being prepared for disk residency.
++ Improved ranged resource downloads with bounded timeouts, retries for transient failures, and resource change detection.
 
 ## 0.0.38
 + Fixed cold start telemetry events not being reported for models that cold start very quickly.

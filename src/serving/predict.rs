@@ -23,6 +23,8 @@
 //! ties its release to the native call actually returning.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use futures_util::StreamExt;
 use muna::MunaError;
@@ -78,6 +80,20 @@ where
     S: futures_util::Stream<Item = Result<T, MunaError>>,
     T: Send + 'static,
 {
+    stream_with_backpressure(guard, Arc::new(AtomicBool::new(false)), op)
+}
+
+fn stream_with_backpressure<T, F, Fut, S>(
+    guard: Guard,
+    backpressured: Arc<AtomicBool>,
+    op: F
+) -> tokio::sync::mpsc::Receiver<Result<T, MunaError>>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = Result<S, MunaError>>,
+    S: futures_util::Stream<Item = Result<T, MunaError>>,
+    T: Send + 'static,
+{
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let handle = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
@@ -91,8 +107,15 @@ where
             };
             let mut stream = std::pin::pin!(stream);
             while let Some(item) = stream.next().await {
-                if tx.send(item).await.is_err() {
-                    break;
+                match tx.try_send(item) {
+                    Ok(()) => {},
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(item)) => {
+                        backpressured.store(true, Ordering::Relaxed);
+                        if tx.send(item).await.is_err() {
+                            break;
+                        }
+                    },
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
         });
@@ -116,7 +139,10 @@ where
 {
     run(guard, move || async move {
         let _execution = model.admit().await?;
-        op().await
+        let started = std::time::Instant::now();
+        let result = op().await;
+        if result.is_err() { model.stats.performance.failure(started); }
+        result
     }).await
 }
 
@@ -126,14 +152,17 @@ pub(crate) fn stream_model<T, F, Fut, S>(
     op: F
 ) -> tokio::sync::mpsc::Receiver<Result<T, MunaError>>
 where
-    F: FnOnce() -> Fut + Send + 'static,
+    F: FnOnce(super::performance::NativeObservation) -> Fut + Send + 'static,
     Fut: Future<Output = Result<S, MunaError>>,
     S: futures_util::Stream<Item = Result<T, MunaError>>,
     T: Send + 'static,
 {
-    stream(guard, move || async move {
+    let backpressured = Arc::new(AtomicBool::new(false));
+    let pressure = backpressured.clone();
+    stream_with_backpressure(guard, backpressured, move || async move {
         let execution = model.admit().await?;
-        let stream = op().await?;
+        let observation = super::performance::NativeObservation::new(model.stats.clone(), pressure);
+        let stream = op(observation).await?;
         Ok(stream.map(move |item| {
             let _keep_execution = &execution;
             item
@@ -229,5 +258,20 @@ mod tests {
         let _reacquired = tokio::time::timeout(Duration::from_secs(1), lock.lock())
             .await
             .expect("guard must be released once the native stream is dropped");
+    }
+
+
+    #[tokio::test]
+    async fn producer_marks_a_full_output_channel_as_backpressured() {
+        let backpressured = Arc::new(AtomicBool::new(false));
+        let mut rx = stream_with_backpressure(None, backpressured.clone(), || async {
+            Ok(futures_util::stream::iter((0..128).map(Ok::<_, MunaError>)))
+        });
+        wait_until(&backpressured).await;
+        let mut values = Vec::new();
+        while let Some(value) = rx.recv().await {
+            values.push(value.unwrap());
+        }
+        assert_eq!(values, (0..128).collect::<Vec<_>>());
     }
 }

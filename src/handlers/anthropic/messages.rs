@@ -59,7 +59,7 @@ pub(crate) async fn messages(
         let meter = StreamMeter::new(model.stats.clone(), StreamKind::Llm, queue_wait);
         // The guard rides with the pump onto the blocking thread and is
         // released once the native stream is dropped.
-        let mut rx = predict::stream_model(model.clone(), guard, move || async move {
+        let mut rx = predict::stream_model(model.clone(), guard, move |observation| async move {
             let inputs = adapter.inputs(&params)?;
             let predictions = muna
                 .predictions
@@ -71,7 +71,7 @@ pub(crate) async fn messages(
                     Some(true),
                 )
                 .await?;
-            adapter.adapt(predictions, None).await
+            adapter.adapt(Box::pin(observation.wrap(predictions)), None).await
         });
         // Commit the response status on the first item. Failures raised
         // before the predictor's first output (context length, malformed
@@ -128,6 +128,7 @@ pub(crate) async fn messages(
         .await?;
         // Non-streamed messages record `Unary`: whole-response latency has
         // no first-yield boundary and must not fatten the TTFT percentiles.
+        model.stats.performance.unary("", &serde_json::Value::Null, dispatched.elapsed());
         model.stats.telemetry.record(PredictionSample {
             at: Instant::now(),
             queue_wait,

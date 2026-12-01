@@ -91,6 +91,7 @@ pub(crate) async fn embeddings(
             .await
     })
     .await?;
+    model.stats.performance.unary("/v1/embeddings", &serde_json::json!({"usage": &response.usage}), dispatched.elapsed());
     model.stats.telemetry.record(PredictionSample {
         at: Instant::now(),
         queue_wait,

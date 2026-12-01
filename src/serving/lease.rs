@@ -189,10 +189,16 @@ impl LeaseSupervisor {
         Ok(BusyGuard { _work: work })
     }
 
-    pub(crate) fn set_weight_on(&self, device: i32, label: &str, weight: u32) {
+    pub(crate) fn set_weight_on(
+        &self,
+        device: i32,
+        label: &str,
+        weight: u32
+    ) -> bool {
         let Ok(ids) = self.context.engine_ids() else {
-            return;
+            return false;
         };
+        let mut found = false;
         for id in ids {
             if self
                 .context
@@ -205,9 +211,12 @@ impl LeaseSupervisor {
             {
                 if let Err(error) = self.context.set_engine_weight(id, weight) {
                     tracing::warn!(%label, %error, "Corby weight update failed");
+                    return false;
                 }
+                found = true;
             }
         }
+        found
     }
 
     /// Expand atomic group counters per device for the existing demand solver

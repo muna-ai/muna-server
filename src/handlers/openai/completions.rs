@@ -60,7 +60,7 @@ pub(crate) async fn chat_completions(
         // released once the native stream is dropped; the meter travels
         // with the stream state and records its telemetry sample when the
         // response body drops (stream end or client disconnect).
-        let mut rx = predict::stream_model(model.clone(), guard, move || async move {
+        let mut rx = predict::stream_model(model.clone(), guard, move |observation| async move {
             let inputs = adapter.inputs(&params)?;
             let predictions = muna
                 .predictions
@@ -74,7 +74,7 @@ pub(crate) async fn chat_completions(
                 .await?;
             adapter
                 .adapt(
-                    predictions,
+                    Box::pin(observation.wrap(predictions)),
                     Some(OpenAICompletionsOptions {
                         include_usage: true,
                     }),
@@ -129,6 +129,7 @@ pub(crate) async fn chat_completions(
         .await?;
         // Non-streamed chat records `Unary`: whole-response latency has no
         // first-yield boundary and must not fatten the TTFT percentiles.
+        model.stats.performance.unary("", &serde_json::Value::Null, dispatched.elapsed());
         model.stats.telemetry.record(PredictionSample {
             at: Instant::now(),
             queue_wait,

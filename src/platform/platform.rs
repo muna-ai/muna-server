@@ -62,8 +62,9 @@ pub(crate) trait Platform: Send + Sync {
     /// Bring the vendor driver up once so the first engine load does not
     /// pay for it: map the runtime library, create the per-device primary
     /// context (or equivalent), and keep both alive for the process
-    /// lifetime. Idempotent and fail-soft; called from `spawn_blocking` at
-    /// boot. `Ok(None)` means the platform has nothing to warm (or already
+    /// lifetime. Idempotent; startup fails if the detected GPU is unusable.
+    /// Called from `spawn_blocking` before heartbeats or model loads.
+    /// `Ok(None)` means the platform has nothing to warm (or already
     /// did).
     fn warm(&self) -> Result<Option<WarmReport>, String>;
 

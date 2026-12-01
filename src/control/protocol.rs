@@ -60,6 +60,9 @@ pub(crate) struct NodeStatus {
     pub uptime_s: u64,
     /// Whether the node is rejecting new inference requests.
     pub draining: bool,
+    /// Unrecoverable node startup failure; reported before exiting nonzero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fatal_error: Option<NodeFailure>,
     /// True only when all resident managed engines use cooperative Corby scheduling.
     pub strict_lease_priority: bool,
     /// Free space in MB on the resource-cache volume. Resources are never
@@ -85,6 +88,11 @@ pub(crate) struct NodeStatus {
     pub load_events: Option<Vec<super::events::ModelLoadEvent>>,
 }
 
+#[derive(Serialize, Clone)]
+pub(crate) struct NodeFailure {
+    pub code: String,
+    pub message: String,
+}
 
 /// Lifecycle state of a model on this node -- the ACTUAL half of the
 /// protocol. Serializes as a lowercase string on the wire (`"caching"`,
@@ -135,6 +143,8 @@ impl From<&BatchPlan> for DispatchMode {
 
 #[derive(Serialize)]
 pub(crate) struct ModelStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduling: Option<crate::serving::optimizer::ControllerReport>,
     /// Predictor tag.
     pub tag: String,
     /// Lowercase hex SHA-256 of the deployment key used for this actual state.
@@ -187,6 +197,12 @@ pub(crate) struct ModelStatus {
     /// Optional so the control-plane golden-JSON mirror is not broken.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_weight: Option<u32>,
+    /// Actual Corby compute-priority class; independent of relative weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_dedicated: Option<bool>,
+    /// Model-aware per-request rates from native/protocol observers.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub performance: Vec<crate::serving::performance::PerformanceSummary>,
     /// Total ns the model's engine has spent holding device-lease turns.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lease_ns_held: Option<u64>,
@@ -244,10 +260,16 @@ pub(crate) enum Residency {
 /// are flat, tag-keyed lists.
 #[derive(Deserialize, Clone)]
 pub(crate) struct ModelDescriptor {
+    #[serde(default)]
+    pub scheduling: Option<Scheduling>,
     /// Predictor tag.
     pub tag: String,
     /// Desired residency.
     pub residency: Residency,
+    /// Requests need these resources now. Download priority is independent of
+    /// whether the control plane has assigned devices for process residency.
+    #[serde(default)]
+    pub inference_pending: bool,
     /// No current copy is disk-ready, so preparation is on the deployment's
     /// critical path. Inference demand always takes precedence over this.
     #[serde(default)]
@@ -268,6 +290,35 @@ pub(crate) struct ModelDescriptor {
     /// to the standalone defaults (see `serving/lease_weights.rs`).
     #[serde(default)]
     pub policy: Option<LeasePolicy>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Scheduling {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub mode: SchedulingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<f64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SchedulingMode {
+    #[default]
+    Automatic,
+    Ratio,
+}
+
+impl Scheduling {
+    pub fn validate(&self) -> bool {
+        self.revision < i64::MAX as u64 && match self.mode {
+            SchedulingMode::Automatic => self.ratio.is_none(),
+            SchedulingMode::Ratio => self.ratio.is_some_and(|ratio|
+                ratio.is_finite() && (0.01..=100.0).contains(&ratio)),
+        }
+    }
 }
 
 /// Slow-moving, per-model lease policy computed by the control plane from
@@ -349,6 +400,7 @@ impl NodeStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
             uptime_s: state.start_time.elapsed().as_secs(),
             draining: state.is_draining(),
+            fatal_error: None,
             strict_lease_priority: matches!(&state.mode, crate::state::ServerMode::Managed(_)) &&
                 state.registry.snapshot().iter().all(|(tag, model)| match model {
                     ModelState::Loading { devices, .. } => devices.as_ref().is_some_and(Vec::is_empty),
@@ -364,7 +416,10 @@ impl NodeStatus {
                 &state.registry,
                 &state.cache,
                 &collect_lease_stats(state)
-            ),
+            ).into_iter().map(|mut model| {
+                model.scheduling = state.optimizer_reports.get(&model.tag).map(|entry| entry.clone());
+                model
+            }).collect(),
         }
     }
 }
@@ -403,6 +458,7 @@ fn collect_model_status(
         .into_iter()
         .map(|(tag, state)| match state {
             ModelState::Loading { devices, key_hash, .. } => ModelStatus {
+                scheduling: None,
                 device_ids: devices,
                 key_hash,
                 ..empty_status(tag, ModelLifecycle::Loading, None)
@@ -411,6 +467,7 @@ fn collect_model_status(
                 let lease = lease.get(&tag);
                 let telemetry = model.stats.telemetry.summarize().unwrap_or_default();
                 ModelStatus {
+                    scheduling: None,
                     tag,
                     key_hash: model.key_hash.clone(),
                     state: if model.execution.is_retired() { ModelLifecycle::Loading } else { ModelLifecycle::Ready },
@@ -428,6 +485,8 @@ fn collect_model_status(
                     download_time_ns: Some(model.stats.download_time_ns()),
                     vram_mb: model.stats.vram_mb(),
                     lease_weight: lease.map(|stats| stats.weight),
+                    lease_dedicated: model.lease.as_ref().map(|lease| lease.dedicated),
+                    performance: model.stats.performance.summarize(),
                     lease_ns_held: lease.map(|stats| stats.ns_held),
                     lease_ns_waited: lease.map(|stats| stats.ns_waited),
                     queue_wait_ms_p95: telemetry.queue_wait_ms_p95,
@@ -441,6 +500,7 @@ fn collect_model_status(
                 }
             },
             ModelState::Failed { error, key_hash, .. } => ModelStatus {
+                scheduling: None,
                 key_hash,
                 ..empty_status(tag, ModelLifecycle::Failed, Some(error))
             }
@@ -506,6 +566,7 @@ fn empty_status(
     error: Option<String>
 ) -> ModelStatus {
     ModelStatus {
+        scheduling: None,
         tag,
         key_hash: None,
         state,
@@ -523,6 +584,8 @@ fn empty_status(
         download_time_ns: None,
         vram_mb: None,
         lease_weight: None,
+        lease_dedicated: None,
+        performance: Vec::new(),
         lease_ns_held: None,
         lease_ns_waited: None,
         queue_wait_ms_p95: None,
@@ -621,6 +684,7 @@ mod tests {
     #[test]
     fn status_device_ids_and_build_serialize() {
         let loading = ModelStatus {
+            scheduling: None,
             device_ids: Some(vec![6]),
             ..empty_status("@muna/gemma-4-26b".to_string(), ModelLifecycle::Loading, None)
         };
@@ -634,6 +698,7 @@ mod tests {
             "device_ids": [6]
         }));
         let ready = ModelStatus {
+            scheduling: None,
             build: Some("9f2c41aa".to_string()),
             ..empty_status("@muna/x".to_string(), ModelLifecycle::Ready, None)
         };

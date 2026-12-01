@@ -9,7 +9,7 @@ use super::*;
 async fn malformed_ranges_fail_without_publication_or_temporary_files() {
     // Wrong start, ignored range, short/long bodies, changed total, missing
     // Content-Range and HTTP failures must never publish a preallocated file.
-    for mode in [3, 4, 5, 6, 7, 8, 9] {
+    for mode in [3, 4, 5, 6, 7, 8, 9, 12, 13] {
         let resource = Resource::new(17);
         resource.mode.store(mode, Ordering::Relaxed);
         let fixture = Fixture::new(&[("resource", resource.clone())]).await;
@@ -31,6 +31,45 @@ async fn malformed_ranges_fail_without_publication_or_temporary_files() {
             std::fs::read(fixture.path("resource")).unwrap(),
             resource.bytes
         );
+        fixture.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn transient_failures_retry_only_the_failed_range_and_count_progress_once() {
+    for mode in [10, 11] {
+        let resource = Resource::new(23);
+        resource.mode.store(mode, Ordering::Relaxed);
+        let fixture = Fixture::new(&[("resource", resource.clone())]).await;
+        let bytes = Arc::new(AtomicU64::new(0));
+        let observed = bytes.clone();
+        let progress: DownloadProgressFn = Arc::new(move |increment, _| {
+            observed.fetch_add(increment, Ordering::Relaxed);
+        });
+        complete(fixture.enqueue(&downloads(), "resource", Priority::default(), Some(progress), None)).await;
+        assert_eq!(std::fs::read(fixture.path("resource")).unwrap(), resource.bytes);
+        assert_eq!(bytes.load(Ordering::Relaxed), 23, "retried bytes counted twice");
+        let bodies = fixture.bodies("resource");
+        for start in (0..23).step_by(4) {
+            assert_eq!(bodies.iter().filter(|request| request.start == start).count(),
+                if start == 8 { 2 } else { 1 }, "mode {mode}, range {start}");
+        }
+        assert!(bodies.iter().all(|request| request.validator.as_deref() == Some("\"fixture-v1\"")));
+        assert_eq!(fixture.origin.requests.lock().unwrap().iter().filter(|request| request.probe).count(), 1);
+        fixture.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn transient_retries_are_bounded_and_changed_objects_are_not_retried() {
+    for (mode, attempts) in [(9, 4), (12, 1), (13, 1)] {
+        let resource = Resource::new(8);
+        resource.mode.store(mode, Ordering::Relaxed);
+        let fixture = Fixture::new(&[("resource", resource)]).await;
+        let result = fixture.enqueue(&downloads(), "resource", Priority::default(), None, None).await.unwrap();
+        assert!(result.is_err());
+        assert_eq!(fixture.bodies("resource").iter().filter(|request| request.start == 0).count(), attempts);
+        assert!(!fixture.path("resource").exists());
         fixture.assert_clean();
     }
 }

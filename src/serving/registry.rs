@@ -79,14 +79,22 @@ pub(crate) struct ReadyModel {
 /// Busy intent drops before the execution read lock permits engine deletion.
 pub(crate) struct ModelAdmission {
     _busy: Option<BusyGuard>,
+    _activity: ModelActivity,
     _execution: tokio::sync::OwnedRwLockReadGuard<()>,
+}
+
+// Admissions may be nested; the controller uses only the nonzero signal.
+struct ModelActivity(Arc<ModelStats>);
+impl Drop for ModelActivity {
+    fn drop(&mut self) { self.0.active_admissions.fetch_sub(1, Ordering::Relaxed); }
 }
 
 impl ReadyModel {
     pub(crate) async fn admit(&self) -> Result<ModelAdmission, muna::MunaError> {
         let execution = self.execution.enter().await?;
         let busy = self.lease.as_ref().map(|lease| lease.enter()).transpose()?;
-        Ok(ModelAdmission { _busy: busy, _execution: execution })
+        self.stats.active_admissions.fetch_add(1, Ordering::Relaxed);
+        Ok(ModelAdmission { _busy: busy, _execution: execution, _activity: ModelActivity(self.stats.clone()) })
     }
 
     pub(crate) fn acceleration(&self) -> Acceleration {
@@ -209,6 +217,7 @@ type Loader = Arc<
 
 /// Shared state behind the cloneable `ModelRegistry` handle.
 struct RegistryInner {
+    load_gates: super::load_gates::LoadGates,
     /// Per-tag slots; a tag's absence means it was never loaded (or was
     /// unloaded).
     models: DashMap<String, Slot>,
@@ -294,6 +303,7 @@ impl ModelRegistry {
     ) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
+                load_gates: Default::default(),
                 models: DashMap::new(),
                 loader,
                 devices,
@@ -572,6 +582,10 @@ impl ModelRegistry {
                 Some(devices) => inner.platform.memory_used_mb_on(devices),
                 None => inner.platform.memory_used_mb(),
             };
+            // Parallel cold starts on one GPU otherwise each include the
+            // other's allocation, inflating admission budgets after a restart.
+            // Resource downloads run independently in the preparation scheduler.
+            let _memory_isolation = inner.load_gates.enter(devices.as_deref()).await;
             let vram_before = memory_used_mb();
             let stats = Arc::new(ModelStats::new());
             let outcome = loading.await;
@@ -582,6 +596,7 @@ impl ModelRegistry {
                     stats.record_vram(after - before);
                 }
             }
+            drop(_memory_isolation);
             // Kept out of `state` so a deferred unload can delete through
             // the instance that actually loaded the handle.
             let mut loaded_muna: Option<Arc<Muna>> = None;

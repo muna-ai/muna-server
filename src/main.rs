@@ -19,6 +19,7 @@ mod crash_reporting;
 mod crash_reporting_tests;
 mod handlers;
 mod notifications;
+mod observers;
 mod platform;
 mod serving;
 mod state;
@@ -107,17 +108,16 @@ async fn serve(cli: &Cli) -> Result<(), String> {
         Some(cli.models.iter().cloned().collect())
     };
     let state = Arc::new(AppState::new(pinned, mode)?);
-    // Warm the platform driver off the runtime thread: a cold driver load
-    // under disk pressure can take seconds, and the listener must bind
-    // regardless. Fail-soft: the engine's own init still works without it.
+    // Validate before advertising capacity or accepting model loads. NVML
+    // detecting an NVIDIA device is not proof that CUDA can initialize it.
     {
         let platform = state.platform.clone();
         tracing::info!(vendor = ?platform.vendor(), "platform detected");
-        tokio::task::spawn_blocking(move || {
+        let validation = tokio::task::spawn_blocking(move || {
             let started = Instant::now();
             let outcome = platform.warm();
             let elapsed_ms = started.elapsed().as_millis();
-            match outcome {
+            match &outcome {
                 Ok(Some(platform::WarmReport { devices })) => tracing::info!(
                     devices,
                     elapsed_ms,
@@ -127,13 +127,23 @@ async fn serve(cli: &Cli) -> Result<(), String> {
                     elapsed_ms,
                     "platform driver had nothing to warm"
                 ),
-                Err(error) => tracing::warn!(
+                Err(error) => tracing::error!(
                     %error,
                     elapsed_ms,
-                    "platform driver warm failed; continuing"
+                    "platform startup validation failed"
                 ),
             }
+            outcome.map(|_| ())
         });
+        let outcome = match tokio::time::timeout(Duration::from_secs(60), validation).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(format!("Platform validation task failed: {error}")),
+            Err(_) => Err("Platform validation timed out after 60 seconds".into()),
+        };
+        if let Err(error) = outcome {
+            control::startup::report_failure(&state, &error).await;
+            return Err(format!("GPU startup validation failed: {error}"));
+        }
     }
     // Eager load: fire-and-forget warms so the port binds immediately;
     // mid-load requests get 429 + Retry-After.

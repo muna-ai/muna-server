@@ -141,10 +141,41 @@ pub(crate) async fn predictions(
     if req.stream {
         stream_prediction(state, tag, model, inputs, acceleration, encoding).await
     } else {
+        // The control plane sends native values, not an OpenAI response. Use
+        // the signature adapter's duration before the dispatcher consumes them.
+        let audio_seconds = model.adapters.transcriptions().ok()
+            .and_then(|adapter| adapter.duration(&inputs).ok());
+        let dispatched = std::time::Instant::now();
         let prediction = state
             .dispatcher
             .create(&tag, &model, inputs, acceleration)
             .await?;
+        if prediction.error.is_none() {
+            use crate::serving::performance::PerformanceMetric;
+            let elapsed = dispatched.elapsed();
+            model.stats.performance.unary("", &serde_json::Value::Null, elapsed);
+            if let Some(seconds) = audio_seconds {
+                model.stats.performance.work(PerformanceMetric::AudioSecondsPerSecond, seconds, elapsed);
+            } else if let Ok(adapter) = model.adapters.embeddings() {
+                // Read only the signature-designated usage dictionary. Never
+                // materialize or copy embedding matrices for the controller.
+                if let Some(Value::Dict(usage)) = adapter.usage.and_then(|index|
+                    prediction.results.as_ref().and_then(|values| values.get(index))) {
+                    if let Some(tokens) = usage.get("prompt_tokens").and_then(JsonValue::as_u64) {
+                        model.stats.performance.work(PerformanceMetric::EmbeddingTokensPerSecond, tokens as f64, elapsed);
+                    }
+                }
+            } else if let Ok(adapter) = model.adapters.images() {
+                let count = match prediction.results.as_ref().and_then(|values| values.get(adapter.output)) {
+                    Some(Value::ImageList(images)) => images.len(),
+                    Some(Value::Image(_)) => 1,
+                    _ => 0,
+                };
+                model.stats.performance.work(PerformanceMetric::ImagesPerSecond, count as f64, elapsed);
+            }
+        } else {
+            model.stats.performance.failure(dispatched);
+        }
         let remote =
             tokio::task::spawn_blocking(move || to_remote_prediction(prediction, &encoding))
                 .await
@@ -175,8 +206,8 @@ async fn stream_prediction(
     let muna = model.muna.clone();
     let stream_tag = tag.clone();
     let devices = model.device_handles()?;
-    let rx = predict::stream_model(model.clone(), guard, move || async move {
-        muna.predictions
+    let rx = predict::stream_model(model.clone(), guard, move |observation| async move {
+        let predictions = muna.predictions
             .stream(
                 &stream_tag,
                 inputs,
@@ -184,7 +215,8 @@ async fn stream_prediction(
                 devices.as_deref(),
                 None,
             )
-            .await
+            .await?;
+        Ok(observation.wrap(predictions))
     });
     let event_stream = futures_util::stream::unfold(
         (rx, tag, meter, encoding),
