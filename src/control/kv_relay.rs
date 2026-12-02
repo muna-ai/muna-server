@@ -557,6 +557,23 @@ mod tests {
     /// test.
     #[tokio::test]
     async fn failed_connects_do_not_leak_fds() {
+        const CHILD_ENV: &str = "MUNA_KV_RELAY_FD_TEST_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            // /proc/self/fd is process-wide: parallel tests must not contribute
+            // sockets, files or runtime descriptors to this measurement.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "control::kv_relay::tests::failed_connects_do_not_leak_fds",
+                    "--nocapture",
+                    "--test-threads=1"
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .expect("could not launch isolated FD leak test");
+            assert!(status.success(), "isolated FD leak test failed: {status}");
+            return;
+        }
         let endpoint = format!(
             "ipc:///tmp/muna-kv-relay-unbound-{}.sock",
             std::process::id()
