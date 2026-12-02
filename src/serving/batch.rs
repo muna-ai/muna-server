@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use muna::types::{BatchMode, Signature, Value};
+use muna::types::{BatchMode, RemoteData, Signature, Value};
 
 /// How the server dispatches predictions for a model, derived from its
 /// signature at load time.
@@ -71,6 +71,21 @@ pub(crate) fn compute_batch_key(
         .filter(|(name, _)| !batch_params.contains(name.as_str()))
         .map(|(name, value)| format!("{}={}", name, value_fingerprint(value)))
         .collect();
+    // Empty modalities cannot be filled by merging another request: a
+    // predictor may require text and images to be mutually exclusive.
+    for name in batch_params {
+        let value = inputs.get(name);
+        let kind = match value {
+            Some(Value::List(_)) => "list".to_string(),
+            Some(Value::ImageList(_)) => "images".to_string(),
+            Some(Value::ArrayList(_)) => "arrays".to_string(),
+            Some(Value::Remote(remote)) if matches!(&remote.data, Some(RemoteData::Sequence(_))) =>
+                format!("remote:{:?}", remote.dtype),
+            Some(value) => format!("opaque:{}", value_fingerprint(value)),
+            None => "absent".to_string(),
+        };
+        parts.push(format!("batch:{name}:{kind}:{}", value.map(batch_len).unwrap_or(0) > 0));
+    }
     parts.sort();
     parts.join("&")
 }
@@ -83,13 +98,23 @@ pub(crate) fn item_count(
 ) -> usize {
     batch_params.iter()
         .filter_map(|name| inputs.get(name))
-        .map(|value| match value {
-            Value::List(items) => items.len(),
-            _ => 1,
-        })
+        .map(batch_len)
         .max()
         .unwrap_or(1)
         .max(1)
+}
+
+pub(crate) fn batch_len(value: &Value) -> usize {
+    match value {
+        Value::List(items) => items.len(),
+        Value::ImageList(items) => items.len(),
+        Value::ArrayList(items) => items.len(),
+        Value::Remote(remote) => match &remote.data {
+            Some(RemoteData::Sequence(items)) => items.len(),
+            _ => 1,
+        },
+        _ => 1,
+    }
 }
 
 /// Produce a deterministic string for a single value, used for batch key

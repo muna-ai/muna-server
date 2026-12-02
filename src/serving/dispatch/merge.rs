@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use muna::types::{Tensor, TensorData, Value};
+use muna::types::{RemoteData, RemoteValue, Tensor, TensorData, Value};
 
 /// Merge a batch of compatible requests into one input map: batch params are
 /// concatenated in request order; broadcast params come from the first
@@ -27,13 +27,29 @@ pub(super) fn merge_inputs(
         }
     }
     for name in batch_params {
-        let mut combined = Vec::new();
-        for inputs in batch {
-            if let Some(Value::List(items)) = inputs.get(name) {
-                combined.extend(items.iter().cloned());
+        let values: Vec<_> = batch.iter().filter_map(|inputs| inputs.get(name)).collect();
+        let Some(first) = values.first() else { continue; };
+        // The batch key separates wire representations and empty modalities.
+        let value = match first {
+            Value::ImageList(_) => Value::ImageList(values.iter().flat_map(|value| match value {
+                Value::ImageList(items) => items.clone(), _ => unreachable!("batch key separates types"),
+            }).collect()),
+            Value::ArrayList(_) => Value::ArrayList(values.iter().flat_map(|value| match value {
+                Value::ArrayList(items) => items.clone(), _ => unreachable!("batch key separates types"),
+            }).collect()),
+            Value::Remote(remote) if matches!(&remote.data, Some(RemoteData::Sequence(_))) => {
+                let items = values.iter().flat_map(|value| match value {
+                    Value::Remote(RemoteValue { data: Some(RemoteData::Sequence(items)), .. }) => items.clone(),
+                    _ => unreachable!("batch key separates types"),
+                }).collect();
+                Value::Remote(RemoteValue { dtype: remote.dtype, data: Some(RemoteData::Sequence(items)) })
             }
-        }
-        merged.insert(name.clone(), Value::List(combined));
+            Value::List(_) => Value::List(values.iter().flat_map(|value| match value {
+                Value::List(items) => items.clone(), _ => unreachable!("batch key separates types"),
+            }).collect()),
+            value => (*value).clone(),
+        };
+        merged.insert(name.clone(), value);
     }
     merged
 }

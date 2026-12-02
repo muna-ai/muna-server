@@ -1,3 +1,6 @@
+## 0.0.40
++ Upgraded `muna` to 0.0.42.
+
 ## 0.0.39
 + Added CUDA runtime startup validation, reporting fatal GPU initialization failures to the control plane before exiting.
 + Fixed inflated VRAM accounting when models initialize concurrently on overlapping GPUs.

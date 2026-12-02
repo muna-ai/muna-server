@@ -113,10 +113,25 @@ mod tests {
     fn model3d_adapter_is_cached_for_the_signature() {
         let adapters = Adapters::new(serde_json::from_value(serde_json::json!({
             "inputs":[
-                {"name":"images","dtype":"image_list","denotation":"openai.chat.completions.images"},
-                {"name":"prompt","dtype":"string","denotation":"openai.images.prompt","optional":true}
+                {
+                    "name": "images",
+                    "dtype": "image_list",
+                    "denotation": "openai.chat.completions.images"
+                },
+                {
+                    "name": "prompt",
+                    "dtype": "string",
+                    "denotation": "openai.images.prompt",
+                    "optional": true
+                }
             ],
-            "outputs":[{"name":"asset","dtype":"binary","denotation":"3d"}]
+            "outputs":[
+                {
+                    "name": "asset",
+                    "dtype": "binary",
+                    "denotation": "3d"
+                }
+            ]
         })).unwrap());
         let first = adapters.model3d().unwrap();
         assert!(Arc::ptr_eq(&first, &adapters.model3d().unwrap()));
@@ -167,8 +182,19 @@ mod tests {
     #[test]
     fn chat_surfaces_require_explicit_messages_denotation() {
         let mut signature: Signature = serde_json::from_value(serde_json::json!({
-            "inputs":[{"name":"conversation", "dtype":"list"}],
-            "outputs":[{"name":"chunk", "dtype":"dict", "schema":{"title":"ChatCompletionChunk"}}],
+            "inputs":[
+                {
+                    "name":"conversation",
+                    "dtype":"list"
+                }
+            ],
+            "outputs":[
+                {
+                    "name": "chunk",
+                    "dtype": "dict",
+                    "schema": { "title":"ChatCompletionChunk" }
+                }
+            ],
         }))
         .unwrap();
         let unannotated = Adapters::new(signature.clone());
@@ -192,8 +218,20 @@ mod tests {
 
     fn signature(input: &str) -> Signature {
         serde_json::from_value(serde_json::json!({
-            "inputs":[{"name":input, "dtype":"list"}],
-            "outputs":[{"name":"vectors", "dtype":"float32", "denotation":"embedding"}],
+            "inputs":[
+                {
+                    "name": input,
+                    "dtype": "list",
+                    "denotation": "openai.embeddings.texts"
+                }
+            ],
+            "outputs":[
+                {
+                    "name": "vectors",
+                    "dtype": "float32",
+                    "denotation": "embedding"
+                }
+            ],
         }))
         .unwrap()
     }
@@ -205,7 +243,7 @@ mod tests {
         let first = old.embeddings().unwrap();
         assert!(Arc::ptr_eq(&first, &old.embeddings().unwrap()));
         assert!(!Arc::ptr_eq(&first, &new.embeddings().unwrap()));
-        assert_eq!(first.input.name, "old_texts");
-        assert_eq!(new.embeddings().unwrap().input.name, "new_texts");
+        assert_eq!(first.input.as_ref().unwrap().name, "old_texts");
+        assert_eq!(new.embeddings().unwrap().input.as_ref().unwrap().name, "new_texts");
     }
 }
