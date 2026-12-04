@@ -3,15 +3,15 @@
 *   Copyright © 2026 NatML Inc. All Rights Reserved.
 */
 
-//! Resumable transfers. A scheduling turn writes a bounded quantum into the
-//! same temporary file; only a complete resource is renamed into the cache.
+//! Resumable transfers. A bounded window refills as individual ranges finish,
+//! until the scheduler asks it to yield. Only complete resources are published.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use muna::DownloadProgressFn;
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::{Client, Response, StatusCode};
@@ -22,14 +22,14 @@ mod ranges;
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
     pub range: u64,
-    pub quantum: u64,
+    pub concurrency: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            range: 4 * 1024 * 1024,
-            quantum: 32 * 1024 * 1024,
+            range: 32 * 1024 * 1024,
+            concurrency: 8,
         }
     }
 }
@@ -178,6 +178,7 @@ impl Transfer {
         &mut self,
         limits: Limits,
         progress: DownloadProgressFn,
+        should_yield: impl Fn() -> bool,
     ) -> Result<bool, String> {
         if self.file.is_none() {
             self.open(&progress).await?;
@@ -189,34 +190,47 @@ impl Transfer {
         match self.source.as_mut().unwrap() {
             Source::Ranges { validator } => {
                 let total = self.total.unwrap();
-                let end = self.completed.saturating_add(limits.quantum).min(total);
                 let mut next = self.completed;
-                let mut requests = Vec::new();
-                while next < end {
-                    let stop = next.saturating_add(limits.range).min(end);
-                    requests.push(ranges::download(
-                        &self.http,
-                        &self.url,
-                        file.clone(),
-                        next..stop,
-                        total,
-                        validator.clone(),
-                        progress.clone(),
-                    ));
-                    next = stop;
+                let mut requests = FuturesUnordered::new();
+                let mut yielding = false;
+                let mut failure = None;
+                loop {
+                    while failure.is_none() && !yielding && next < total && requests.len() < limits.concurrency {
+                        let stop = next.saturating_add(limits.range).min(total);
+                        requests.push(ranges::download(
+                            &self.http,
+                            &self.url,
+                            file.clone(),
+                            next..stop,
+                            total,
+                            validator.clone(),
+                            progress.clone(),
+                        ));
+                        next = stop;
+                    }
+                    let Some(result) = requests.next().await else { break; };
+                    if let Err(error) = result {
+                        failure.get_or_insert(error);
+                    }
+                    // A slow range occupies only its own slot. Check priority
+                    // before every refill, then drain outstanding requests on
+                    // yield or error so no writes outlive this scheduling turn.
+                    if failure.is_none() && !yielding {
+                        yielding = should_yield();
+                    }
                 }
-                // Drain every request, including on error, before cleaning up
-                // the file or giving the next job the physical transfer slot.
-                for result in join_all(requests).await {
-                    result?;
+                if let Some(error) = failure {
+                    return Err(error);
                 }
-                self.completed = end;
-                Ok(end == total)
+                // All issued ranges form a contiguous prefix, even when they
+                // finish out of order. A later turn resumes at its exact end.
+                self.completed = next;
+                Ok(next == total)
             }
             Source::Stream { response, pending } => {
                 let mut bytes = Vec::new();
                 let mut eof = false;
-                while bytes.len() < limits.quantum as usize {
+                while bytes.len() < limits.range as usize {
                     if pending.is_empty() {
                         match response
                             .chunk()
@@ -230,7 +244,7 @@ impl Transfer {
                             }
                         }
                     }
-                    let count = pending.len().min(limits.quantum as usize - bytes.len());
+                    let count = pending.len().min(limits.range as usize - bytes.len());
                     bytes.extend_from_slice(&pending.split_to(count));
                 }
                 let next = self.completed.saturating_add(bytes.len() as u64);

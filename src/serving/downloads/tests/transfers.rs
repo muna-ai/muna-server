@@ -96,7 +96,7 @@ async fn failures_reach_shared_waiters_and_do_not_block_the_next_job() {
 }
 
 #[tokio::test]
-async fn streams_resume_the_same_response_across_quanta() {
+async fn streams_resume_the_same_response_across_turns() {
     for mode in [1, 2] {
         let resource = Resource::new(23);
         resource.mode.store(mode, Ordering::Relaxed);
@@ -109,15 +109,15 @@ async fn streams_resume_the_same_response_across_quanta() {
             observed.fetch_add(increment, Ordering::Relaxed);
         });
         let limits = Limits {
-            range: 4,
-            quantum: 8,
+            range: 8,
+            concurrency: 2,
         };
-        assert!(!transfer.advance(limits, progress.clone()).await.unwrap());
+        assert!(!transfer.advance(limits, progress.clone(), || false).await.unwrap());
         assert!(!path.exists());
         assert_eq!(bytes.load(Ordering::Relaxed), 8);
-        assert!(!transfer.advance(limits, progress.clone()).await.unwrap());
+        assert!(!transfer.advance(limits, progress.clone(), || false).await.unwrap());
         assert_eq!(bytes.load(Ordering::Relaxed), 16);
-        assert!(transfer.advance(limits, progress).await.unwrap());
+        assert!(transfer.advance(limits, progress, || false).await.unwrap());
         transfer.publish().await.unwrap();
         assert_eq!(std::fs::read(path).unwrap(), resource.bytes);
         assert_eq!(bytes.load(Ordering::Relaxed), 23);
@@ -173,9 +173,10 @@ async fn probe_size_must_match_the_admitted_manifest() {
         .advance(
             Limits {
                 range: 4,
-                quantum: 8
+                concurrency: 2
             },
-            progress
+            progress,
+            || false
         )
         .await
         .unwrap_err()

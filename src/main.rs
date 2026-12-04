@@ -19,7 +19,6 @@ mod crash_reporting;
 mod crash_reporting_tests;
 mod handlers;
 mod notifications;
-mod observers;
 mod platform;
 mod serving;
 mod state;

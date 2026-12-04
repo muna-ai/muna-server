@@ -31,7 +31,7 @@ pub(crate) struct ServerClient {
     inner: MunaClient,
     deployment: Option<DeploymentCache>,
     /// Dedicated CDN client for `download`. The API client's pool is
-    /// unrelated to CDN traffic. The server schedules bounded range batches
+    /// unrelated to CDN traffic. The server schedules bounded range windows
     /// and publishes ephemeral cache files without per-resource fsync.
     http: reqwest::Client,
     preparation: Option<(String, PreparationTracker)>,

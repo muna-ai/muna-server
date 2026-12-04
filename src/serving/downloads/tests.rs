@@ -24,6 +24,7 @@ struct Resource {
     // 0: ranges; 1: stream; 2: unknown-length stream; >=3: invalid response.
     mode: Arc<AtomicU8>,
     gate: Option<Arc<Semaphore>>,
+    range_gates: HashMap<usize, Arc<Semaphore>>,
 }
 
 impl Resource {
@@ -32,6 +33,7 @@ impl Resource {
             bytes: (0..size).map(|i| (i % 251) as u8).collect(),
             mode: Arc::default(),
             gate: None,
+            range_gates: HashMap::new(),
         }
     }
 
@@ -231,15 +233,14 @@ async fn serve(
         validator: headers.get("if-range").and_then(|value| value.to_str().ok()).map(str::to_string),
     });
     if !probe {
-        if let Some(gate) = &resource.gate {
+        if let Some(gate) = resource.range_gates.get(&start).or(resource.gate.as_ref()) {
             gate.acquire().await.unwrap().forget();
         }
     }
     if mode == 9 && !probe {
         return Response::builder().status(503).body(Body::empty()).unwrap();
     }
-    // Fail a range in the second batch once, after an earlier batch has been
-    // written. Other simultaneous ranges still succeed normally.
+    // Fail a later range once. Other slots and already written ranges survive.
     if matches!(mode, 10 | 11) && start == 8 && !probe &&
         resource.mode.compare_exchange(mode, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
         if mode == 10 {
@@ -315,7 +316,7 @@ fn downloads() -> Downloads {
     Downloads(Arc::new(Inner {
         limits: Limits {
             range: 4,
-            quantum: 8,
+            concurrency: 2,
         },
         ..Inner::default()
     }))

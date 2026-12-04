@@ -6,6 +6,34 @@
 use super::*;
 
 #[tokio::test]
+async fn a_slow_range_does_not_block_refilling_other_slots() {
+    let mut resource = Resource::gated(32);
+    let gate = resource.gate.clone().unwrap();
+    let slow = Arc::new(Semaphore::new(0));
+    resource.range_gates.insert(0, slow.clone());
+    let fixture = Fixture::new(&[("resource", resource.clone())]).await;
+    let downloads = downloads();
+    let task = fixture.enqueue(&downloads, "resource", Priority::default(), None, None);
+    until(|| fixture.bodies("resource").len() == 2).await;
+
+    // Offset zero stays blocked. Completing the other slot must immediately
+    // issue its replacement, with no third request until that slot is free.
+    gate.add_permits(1);
+    until(|| fixture.bodies("resource").len() == 3).await;
+    assert_eq!(fixture.bodies("resource")[2].start, 8);
+    assert!(!fixture.path("resource").exists());
+    gate.add_permits(100);
+    until(|| downloads.0.queue.lock().unwrap().jobs[&fixture.path("resource")]
+        .state.lock().unwrap().available == 28).await;
+    assert!(!task.is_finished());
+    slow.add_permits(1);
+    complete(task).await;
+    assert_eq!(std::fs::read(fixture.path("resource")).unwrap(), resource.bytes);
+    assert_eq!(fixture.bodies("resource").len(), 8);
+    fixture.assert_clean();
+}
+
+#[tokio::test]
 async fn urgent_download_interrupts_a_file_and_resumes_without_repeating_ranges() {
     let background = Resource::gated(32);
     let gate = background.gate.clone().unwrap();
@@ -60,6 +88,49 @@ async fn urgent_download_interrupts_a_file_and_resumes_without_repeating_ranges(
             .map(|start| (start, start + 3))
             .collect::<Vec<_>>()
     );
+    let requests = fixture.origin.requests.lock().unwrap();
+    let urgent = requests.iter().position(|request| request.name == "urgent").unwrap();
+    let resumed = requests.iter().position(|request| request.name == "background" && request.start == 8).unwrap();
+    assert!(urgent < resumed, "priority change refilled a background slot");
+    fixture.assert_clean();
+}
+
+#[tokio::test]
+async fn priority_changes_drain_out_of_order_ranges_before_resuming() {
+    let mut background = Resource::gated(32);
+    let gate = background.gate.clone().unwrap();
+    let slow = Arc::new(Semaphore::new(0));
+    background.range_gates.insert(0, slow.clone());
+    let fixture = Fixture::new(&[("background", background.clone()), ("urgent", Resource::new(5))]).await;
+    let downloads = downloads();
+    let first = fixture.enqueue(&downloads, "background", Priority::default(), None, None);
+    until(|| fixture.bodies("background").len() == 2).await;
+    gate.add_permits(1);
+    until(|| fixture.bodies("background").len() == 3).await;
+
+    let priority = Priority::default();
+    let urgent = fixture.enqueue(&downloads, "urgent", priority.clone(), None, None);
+    registered(&downloads, &fixture.path("urgent"), 1).await;
+    priority.set_process(true);
+    gate.add_permits(1);
+    until(|| downloads.0.queue.lock().unwrap().jobs[&fixture.path("background")]
+        .state.lock().unwrap().available == 8).await;
+    // The two later ranges have finished; offset zero is still outstanding.
+    slow.add_permits(1);
+    complete(urgent).await;
+    assert!(!fixture.path("background").exists());
+    gate.add_permits(100);
+    complete(first).await;
+
+    assert_eq!(std::fs::read(fixture.path("background")).unwrap(), background.bytes);
+    let requests = fixture.origin.requests.lock().unwrap();
+    let urgent = requests.iter().position(|request| request.name == "urgent").unwrap();
+    let resumed = requests.iter().position(|request| request.name == "background" && request.start == 12).unwrap();
+    assert!(urgent < resumed);
+    let mut starts: Vec<_> = requests.iter().filter(|request| request.name == "background" && !request.probe)
+        .map(|request| request.start).collect();
+    starts.sort_unstable();
+    assert_eq!(starts, (0..32).step_by(4).collect::<Vec<_>>());
     fixture.assert_clean();
 }
 
@@ -254,7 +325,7 @@ async fn canceled_unstarted_jobs_are_skipped_and_publication_is_rechecked() {
 }
 
 #[tokio::test]
-async fn aging_gives_large_models_one_turn_without_returning_to_file_fifo() {
+async fn aging_gives_large_models_one_window_without_returning_to_file_fifo() {
     let blocker = Resource::gated(16);
     let gate = blocker.gate.clone().unwrap();
     let fixture = Fixture::new(&[
@@ -295,6 +366,6 @@ async fn aging_gives_large_models_one_turn_without_returning_to_file_fifo() {
     assert!(first("aged") < first("small"));
     assert!(
         first("small") < resumed,
-        "aging should grant one quantum, not the whole file"
+        "aging should grant one window, not the whole file"
     );
 }

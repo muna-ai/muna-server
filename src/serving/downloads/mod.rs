@@ -4,7 +4,7 @@
 */
 
 //! Node-wide resource transfers. Complete files bypass the queue; missing files
-//! share one resumable job. Each bounded range batch yields to model urgency.
+//! share one resumable job. Rolling range windows yield to model urgency.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
@@ -255,6 +255,16 @@ impl Downloads {
         });
     }
 
+    fn should_yield(&self, job: &Job) -> bool {
+        let queue = self.0.queue.lock().unwrap();
+        let now = Instant::now();
+        // Servicing a range consumes this job's aging credit. Otherwise a
+        // previously starved job would keep its boosted rank for the full file.
+        job.state.lock().unwrap().last_served = now;
+        let rank = job.rank(now);
+        queue.pending.iter().any(|pending| pending.rank(now) < rank)
+    }
+
     async fn run(&self) {
         loop {
             let job = {
@@ -326,7 +336,7 @@ impl Downloads {
             Arc::new(move |increment, total| observed.report(&disk, increment, total));
         let outcome = {
             let mut transfer = job.transfer.lock().await;
-            match transfer.advance(self.0.limits, progress).await {
+            match transfer.advance(self.0.limits, progress, || self.should_yield(job)).await {
                 Ok(true) => transfer.publish().await.map(|()| true),
                 other => other,
             }

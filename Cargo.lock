@@ -1189,9 +1189,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muna"
-version = "0.0.42"
+version = "0.0.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74f36731da4084f821150724854818f2b9f7fad29fe66a7b5e7f95111e5628e1"
+checksum = "cd053b7813ae81767e75244d5d15a409d189c018f0e2febd372ae1d1a9953ee8"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "muna-server"
-version = "0.0.40"
+version = "0.0.41"
 dependencies = [
  "async-channel",
  "async-trait",

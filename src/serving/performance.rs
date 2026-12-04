@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{Stream, StreamExt};
-use muna::types::{Prediction, Value as NativeValue};
+use muna::types::Prediction;
 use muna::MunaError;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-use crate::observers::{
+use muna::beta::observers::{
     GenerationObservation, Observer, OpenAICompletionObserver, OpenAIEmbeddingsObserver,
     OpenAIImagesObserver, OpenAITranscriptionsObserver, Outcome,
 };
@@ -204,9 +204,9 @@ impl PerformanceWindow {
         started: Instant,
         elapsed: Duration,
     ) {
-        // A final usage total is sufficient for exact request output throughput,
-        // including prefill/lease wait. It cannot establish decode-only TPS:
-        // text chunks may commit several tokens and lack per-commit usage.
+        // Whole-request throughput includes prefill/lease wait. The SDK also
+        // measures approximate generation TPS over the native content span,
+        // including when usage is only reported in the final frame.
         if observation.outcome == Outcome::Completed
             && observation.finished
             && !observation.multiple_choices
@@ -292,7 +292,7 @@ pub(crate) struct NativeObservation {
     stats: Arc<super::stats::ModelStats>,
     backpressured: Arc<AtomicBool>,
     started: Instant,
-    observer: Option<OpenAICompletionObserver>,
+    observer: OpenAICompletionObserver,
     complete: bool,
     failed: bool,
 }
@@ -306,7 +306,7 @@ impl NativeObservation {
             stats,
             backpressured,
             started: Instant::now(),
-            observer: None,
+            observer: OpenAICompletionObserver::default(),
             complete: false,
             failed: false,
         }
@@ -339,33 +339,8 @@ impl NativeObservation {
 
     fn observe(&mut self, prediction: &Prediction) {
         self.failed |= prediction.error.is_some();
-        for result in prediction.results.iter().flatten() {
-            let NativeValue::Dict(map) = result else {
-                continue;
-            };
-            if !matches!(
-                map.get("object").and_then(Value::as_str),
-                Some("chat.completion.chunk" | "chat.completion")
-            ) {
-                continue;
-            }
-            // Only the small protocol metadata is cloned, never embeddings,
-            // image buffers, or arbitrary output tensors.
-            let value = json!({
-                "object": map.get("object"),
-                "choices": map.get("choices"),
-                "usage": map.get("usage"),
-            });
-            let observer = self
-                .observer
-                .take()
-                .unwrap_or_else(|| OpenAICompletionObserver::native(true));
-            self.observer = Some(
-                observer
-                    .observe_prediction(&value, prediction.latency)
-                    .observe(&value, self.started.elapsed()),
-            );
-        }
+        self.observer =
+            std::mem::take(&mut self.observer).observe(prediction, self.started.elapsed());
     }
 }
 
@@ -383,22 +358,23 @@ impl Drop for NativeObservation {
         } else {
             self.stats.performance.failure(self.started);
         }
-        if let Some(mut observer) = self.observer.take() {
-            if self.backpressured.load(Ordering::Relaxed) {
-                observer.backpressure();
-            }
-            self.stats.performance.generation_since(
-                observer.finish(self.started.elapsed(), outcome),
-                self.started,
-                self.started.elapsed(),
-            );
+        let mut observer = std::mem::take(&mut self.observer);
+        if self.backpressured.load(Ordering::Relaxed) {
+            observer.backpressure();
         }
+        self.stats.performance.generation_since(
+            observer.finish(self.started.elapsed(), outcome),
+            self.started,
+            self.started.elapsed(),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muna::types::Value as NativeValue;
+    use serde_json::json;
 
     #[test]
     fn metrics_have_independent_sample_floors_and_units() {
@@ -470,7 +446,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_streams_record_exact_commit_tps_and_never_retain_text() {
+    async fn native_streams_record_approximate_generation_tps_and_never_retain_text() {
         let stats = Arc::new(super::super::stats::ModelStats::new());
         for _ in 0..5 {
             let observed = NativeObservation::new(stats.clone(), Arc::new(AtomicBool::new(false)));
@@ -486,7 +462,7 @@ mod tests {
             .find(|item| item.metric == PerformanceMetric::GenerationTokensPerSecond)
             .unwrap();
         assert_eq!(generated.samples, 5);
-        assert_eq!(generated.p50, 120.0);
+        assert_eq!(generated.p50, 170.0);
         assert!(!serde_json::to_string(&summary)
             .unwrap()
             .contains("not retained"));
@@ -534,15 +510,25 @@ mod tests {
     }
 
     #[test]
-    fn final_only_usage_measures_request_throughput_without_inventing_decode_tps() {
+    fn final_only_usage_measures_generation_and_whole_request_throughput() {
         let elapsed = Duration::from_secs(2);
-        let observer = OpenAICompletionObserver::native(true)
-            .observe_prediction(&json!({"choices":[{"index":0,"delta":{"content":"several tokens"}}]}), Some(100.0))
-            .observe(&json!({"choices":[{"index":0,"delta":{"content":"several tokens"}}]}), Duration::from_millis(100))
-            .observe_prediction(&json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":120}}), Some(2000.0))
-            .observe(&json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":120}}), elapsed);
+        let mut terminal = prediction(120, 2000.0, true);
+        if let NativeValue::Dict(value) = &mut terminal.results.as_mut().unwrap()[0] {
+            value["choices"][0]["delta"] = json!({});
+        }
+        let mut first = prediction(0, 100.0, false);
+        let mut last = prediction(0, 1100.0, false);
+        for frame in [&mut first, &mut last] {
+            if let NativeValue::Dict(value) = &mut frame.results.as_mut().unwrap()[0] {
+                value.remove("usage");
+            }
+        }
+        let observer = OpenAICompletionObserver::default()
+            .observe(&first, Duration::from_millis(100))
+            .observe(&last, Duration::from_millis(1100))
+            .observe(&terminal, elapsed);
         let observation = observer.finish(elapsed, Outcome::Completed);
-        assert!(observation.generation_tps.is_none());
+        assert_eq!(observation.generation_tps, Some(120.0));
         let window = PerformanceWindow::default();
         let started = Instant::now() - elapsed;
         window.generation_since(observation, started, elapsed);
@@ -554,8 +540,8 @@ mod tests {
         assert_eq!(
             window
                 .measure_since(started, PerformanceMetric::GenerationTokensPerSecond)
-                .samples,
-            0
+                .rate,
+            120.0
         );
     }
 

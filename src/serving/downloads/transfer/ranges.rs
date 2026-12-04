@@ -63,8 +63,8 @@ pub(super) async fn download(
     validator: Option<Validator>,
     progress: DownloadProgressFn,
 ) -> Result<(), String> {
-    // A retry owns only this range. Other ranges in the batch and all earlier
-    // batches stay written; progress is counted once, after a successful read.
+    // A retry owns only this range. Other slots keep transferring and completed
+    // ranges stay written; progress is counted once, after a successful read.
     let mut attempt = 0;
     let bytes = loop {
         match read(http, url, &range, total, validator.as_ref()).await {
@@ -132,7 +132,7 @@ async fn read(
         return Err(Failure::Invalid("Resource range has an unexpected length.".into()));
     }
     // One bounded buffer and one blocking write per range, rather than a
-    // blocking task per network packet. All buffers fit in the current quantum.
+    // blocking task per network packet. Buffers are bounded by the range window.
     let mut bytes = Vec::with_capacity(expected as usize);
     while let Some(chunk) = response
         .chunk()
