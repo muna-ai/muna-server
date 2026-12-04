@@ -19,7 +19,6 @@ use reqwest::{Client, Response, StatusCode};
 use super::file;
 
 const MAX_ATTEMPTS: u32 = 4;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub(super) struct Validator {
@@ -97,8 +96,6 @@ async fn read(
 ) -> Result<Vec<u8>, Failure> {
     let mut request = http
         .get(url)
-        // A stalled response must not hold the node's transfer slot forever.
-        .timeout(REQUEST_TIMEOUT)
         .header(ACCEPT_ENCODING, "identity")
         .header(RANGE, format!("bytes={}-{}", range.start, range.end - 1));
     if let Some(validator) = validator {

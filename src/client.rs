@@ -7,6 +7,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use muna::client::{
@@ -20,6 +21,8 @@ use crate::serving::downloads::{Downloads, Priority};
 
 mod metadata;
 mod preparation;
+#[cfg(test)]
+mod download_tests;
 pub(crate) use metadata::key_hash;
 use metadata::DeploymentCache;
 
@@ -95,6 +98,10 @@ impl ServerClient {
 fn cdn_client() -> reqwest::Client {
     reqwest::Client::builder()
         .user_agent("muna-server")
+        .connect_timeout(Duration::from_secs(10))
+        // Reset on every read: a progressing 32 MiB range may take longer
+        // than ten seconds. Bound stalled headers and bodies, not total time.
+        .read_timeout(Duration::from_secs(10))
         .build()
         .expect("failed to build reqwest client")
 }
