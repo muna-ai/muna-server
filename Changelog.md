@@ -1,3 +1,6 @@
+## 0.0.42
+*INCOMPLETE*
+
 ## 0.0.41
 + Improved resource download speeds when caching new models to the disk.
 + Upgraded `muna` to 0.0.43.
