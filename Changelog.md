@@ -1,3 +1,6 @@
+## 0.0.43
+*INCOMPLETE*
+
 ## 0.0.42
 + Added support for `extra_body` arguments in OpenAI and Anthropic endpoint handlers.
 + Upgraded `muna` to 0.0.44.

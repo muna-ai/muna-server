@@ -1232,7 +1232,7 @@ dependencies = [
 
 [[package]]
 name = "muna-server"
-version = "0.0.42"
+version = "0.0.43"
 dependencies = [
  "async-channel",
  "async-trait",
