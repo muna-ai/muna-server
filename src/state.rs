@@ -115,7 +115,7 @@ pub(crate) struct AppState {
     /// Cancelled on the first SIGINT or SIGTERM. Background loops exit on
     /// it; the heartbeat sends one final report first.
     pub shutdown: CancellationToken,
-    /// Set by `/drain` or a heartbeat response; new inference requests are
+    /// Set by shutdown signals or a heartbeat response; new inference requests are
     /// rejected while draining.
     draining: AtomicBool,
     /// Next API check-in time for each loaded model.
@@ -210,8 +210,10 @@ impl AppState {
     }
 
     pub(crate) fn set_draining(&self, draining: bool) {
-        self.draining.store(draining, Ordering::Relaxed);
-        self.notifications.status_changed();
+        self.registry.set_draining(draining);
+        if self.draining.swap(draining, Ordering::AcqRel) != draining {
+            self.notifications.status_changed();
+        }
     }
 
     /// Refresh the runtime token for a loaded model if its check-in is due.

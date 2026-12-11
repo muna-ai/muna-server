@@ -31,7 +31,12 @@ from typing import Annotated
 
 @compile(
     tag="@muna/test-slow-coldstart",
-    access="unlisted"
+    access="unlisted",
+    targets=[
+        "arm64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc"
+    ]
 )
 def slow_coldstart() -> Annotated[
     str,

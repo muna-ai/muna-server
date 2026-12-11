@@ -18,6 +18,7 @@ travels in each request's `model` field, so one server can serve any predictor o
 | `POST` | `/v1/images/edits` | Image editing, depth estimation, and 3D assets (JSON references or multipart uploads). |
 | `POST` | `/v1/embeddings`       | OpenAI-compatible embeddings.                            |
 | `POST` | `/v1/audio/transcriptions` | OpenAI-compatible audio transcriptions. |
+| `POST` | `/v1/audio/speech` | OpenAI-compatible text-to-speech with binary audio responses. |
 
 ## Start the Server
 

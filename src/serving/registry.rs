@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -215,14 +215,21 @@ type Loader = Arc<
         + Sync
 >;
 
+type Unloader = Arc<dyn Fn(Arc<Muna>, String)
+    -> futures_util::future::BoxFuture<'static, bool> + Send + Sync>;
+
 /// Shared state behind the cloneable `ModelRegistry` handle.
 struct RegistryInner {
     load_gates: super::load_gates::LoadGates,
+    /// Serializes the drain fence with creating a new loading slot. Never
+    /// held while waiting for native initialization or execution.
+    draining: RwLock<bool>,
     /// Per-tag slots; a tag's absence means it was never loaded (or was
     /// unloaded).
     models: DashMap<String, Slot>,
     /// Warmup delegate invoked by `spawn_load` (injectable for tests).
     loader: Loader,
+    unloader: Unloader,
     /// Control-plane device assignments, read when a load starts.
     devices: DeviceStore,
     keys: KeyStore,
@@ -304,8 +311,10 @@ impl ModelRegistry {
         Self {
             inner: Arc::new(RegistryInner {
                 load_gates: Default::default(),
+                draining: RwLock::new(false),
                 models: DashMap::new(),
                 loader,
+                unloader: Arc::new(|muna, tag| Box::pin(async move { delete_predictor(&muna, &tag).await })),
                 devices,
                 keys: Arc::default(),
                 pinned,
@@ -340,36 +349,40 @@ impl ModelRegistry {
         let deadline = Instant::now() + HOLD_THRESHOLD;
         loop {
             // Map access is synchronous; waiting happens outside the shard lock.
-            let mut waiter = match self.inner.models.entry(tag.to_string()) {
-                dashmap::Entry::Occupied(entry) => match &entry.get().state {
-                    ModelState::Ready(model) if !model.execution.is_retired() => return Ok(model.clone()),
-                    ModelState::Ready(_) => return Err(RegistryError::Loading { retry_after: 1 }),
-                    ModelState::Failed { error, .. } => {
-                        let error = error.clone();
-                        entry.remove();
-                        return Err(RegistryError::Failed(error));
-                    }
-                    ModelState::Loading { since, .. } => {
-                        let since = *since;
-                        if Instant::now() >= deadline {
-                            return Err(RegistryError::Loading {
-                                retry_after: self.retry_after(since)
-                            });
+            let mut waiter = {
+                let draining = self.inner.draining.read().unwrap();
+                if *draining { return Err(RegistryError::Loading { retry_after: 1 }); }
+                match self.inner.models.entry(tag.to_string()) {
+                    dashmap::Entry::Occupied(entry) => match &entry.get().state {
+                        ModelState::Ready(model) if !model.execution.is_retired() => return Ok(model.clone()),
+                        ModelState::Ready(_) => return Err(RegistryError::Loading { retry_after: 1 }),
+                        ModelState::Failed { error, .. } => {
+                            let error = error.clone();
+                            entry.remove();
+                            return Err(RegistryError::Failed(error));
                         }
-                        entry.get().watch.subscribe()
+                        ModelState::Loading { since, .. } => {
+                            let since = *since;
+                            if Instant::now() >= deadline {
+                                return Err(RegistryError::Loading {
+                                    retry_after: self.retry_after(since)
+                                });
+                            }
+                            entry.get().watch.subscribe()
+                        }
+                    },
+                    dashmap::Entry::Vacant(entry) => {
+                        let (watch, rx) = tokio::sync::watch::channel(());
+                        let devices = self.assigned_devices(tag);
+                        entry.insert(Slot {
+                            state: ModelState::Loading { since: Instant::now(), devices: devices.clone(), key_hash: self.current_key_hash(tag) },
+                            watch,
+                            unload_requested: false
+                        });
+                        self.inner.notifications.status_changed();
+                        self.spawn_load(tag.to_string(), devices);
+                        rx
                     }
-                },
-                dashmap::Entry::Vacant(entry) => {
-                    let (watch, rx) = tokio::sync::watch::channel(());
-                    let devices = self.assigned_devices(tag);
-                    entry.insert(Slot {
-                        state: ModelState::Loading { since: Instant::now(), devices: devices.clone(), key_hash: self.current_key_hash(tag) },
-                        watch,
-                        unload_requested: false
-                    });
-                    self.inner.notifications.status_changed();
-                    self.spawn_load(tag.to_string(), devices);
-                    rx
                 }
             };
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -407,6 +420,8 @@ impl ModelRegistry {
     /// A warm directive for a tag outside the pinned set is a control-plane
     /// misconfiguration: logged and ignored.
     pub(crate) fn warm(&self, tag: &str) {
+        let draining = self.inner.draining.read().unwrap();
+        if *draining { return; }
         if !self.serves(tag) {
             tracing::warn!(tag = %tag, "warm ignored: tag is not in this server's --models set");
             return;
@@ -415,6 +430,7 @@ impl ModelRegistry {
             dashmap::Entry::Occupied(entry) => {
                 if matches!(entry.get().state, ModelState::Failed { .. }) {
                     entry.remove();
+                    drop(draining);
                     self.warm(tag);
                 }
             }
@@ -466,55 +482,66 @@ impl ModelRegistry {
         self.warm(tag);
     }
 
+    /// Fence slot creation before a draining snapshot can acknowledge cleanup.
+    pub(crate) fn set_draining(&self, draining: bool) {
+        *self.inner.draining.write().unwrap() = draining;
+    }
+
     /// Stop new admissions synchronously, before waiting on any engine drain.
     pub(crate) fn retire(&self, tag: &str) {
         if let Some(mut slot) = self.inner.models.get_mut(tag) {
+            let changed = !slot.unload_requested;
             slot.unload_requested = true;
             if let ModelState::Ready(model) = &slot.state {
                 model.execution.retire();
             }
+            if changed { self.inner.notifications.status_changed(); }
         }
-        self.inner.notifications.status_changed();
     }
 
     /// Drain native execution and delete through the owning SDK client. An
-    /// initializing engine is deleted by its load task; wait for that deletion
-    /// before making the tag available for another deployment.
-    pub(crate) async fn unload(&self, tag: &str) {
-        let (model, mut completion) = {
-            let Some(mut slot) = self.inner.models.get_mut(tag) else { return; };
-            match &slot.state {
-                ModelState::Loading { .. } => {
-                    slot.unload_requested = true;
-                    (None, Some(slot.watch.subscribe()))
+    /// initializing engine publishes its retired handle before deletion, so a
+    /// failed cleanup stays tracked. Returns false when deletion needs a retry.
+    pub(crate) async fn unload(&self, tag: &str) -> bool {
+        self.retire(tag);
+        loop {
+            let (model, mut completion) = {
+                let Some(mut slot) = self.inner.models.get_mut(tag) else { return true; };
+                match &slot.state {
+                    ModelState::Loading { .. } => {
+                        slot.unload_requested = true;
+                        (None, Some(slot.watch.subscribe()))
+                    }
+                    ModelState::Ready(model) => (Some(model.clone()), None),
+                    ModelState::Failed { .. } => (None, None),
                 }
-                ModelState::Ready(model) => (Some(model.clone()), None),
-                ModelState::Failed { .. } => (None, None),
+            };
+            if let Some(waiter) = &mut completion {
+                // Native initialization is not cancellable. Re-read its
+                // retired handle after completion before trying deletion.
+                let _ = waiter.changed().await;
+                continue;
             }
-        };
-        if let Some(waiter) = &mut completion {
-            // Native initialization is not cancellable. Its task deletes the
-            // resulting handle before closing the slot, then replacement is safe.
-            while waiter.changed().await.is_ok() {}
-            return;
-        }
-        let Some(model) = model else {
+            let Some(model) = model else {
+                self.inner.models.remove(tag);
+                self.inner.notifications.status_changed();
+                return true;
+            };
+            // Keep the slot occupied until the old engine is gone. Neither a
+            // request nor a heartbeat may load a second copy during this drain.
+            let _exclusive = model.execution.gate.clone().write_owned().await;
+            if !self.inner.models.get(tag).is_some_and(|slot|
+                matches!(&slot.state, ModelState::Ready(current) if Arc::ptr_eq(current, &model))) {
+                return true;
+            }
+            // Keep failures visible and retired. The next directive can retry.
+            if !(self.inner.unloader)(model.muna.clone(), tag.to_string()).await {
+                return false;
+            }
             self.inner.models.remove(tag);
             self.inner.notifications.status_changed();
-            return;
-        };
-        model.execution.retire();
-        self.inner.notifications.status_changed();
-        // Keep the slot occupied until the old engine is gone. Neither a request
-        // nor the next heartbeat can start a second copy during this drain.
-        let _exclusive = model.execution.gate.clone().write_owned().await;
-        if !self.inner.models.get(tag).is_some_and(|slot|
-            matches!(&slot.state, ModelState::Ready(current) if Arc::ptr_eq(current, &model))) {
-            return;
+            return true;
         }
-        delete_predictor(&model.muna, tag).await;
-        self.inner.models.remove(tag);
-        self.inner.notifications.status_changed();
     }
 
     /// Snapshot every slot's state for status reporting.
@@ -573,6 +600,7 @@ impl ModelRegistry {
     ) {
         let key_hash = self.current_key_hash(&tag);
         let inner = self.inner.clone();
+        let registry = self.clone();
         let loading = (inner.loader)(tag.clone(), devices.clone());
         tokio::spawn(async move {
             let start = Instant::now();
@@ -599,7 +627,6 @@ impl ModelRegistry {
             drop(_memory_isolation);
             // Kept out of `state` so a deferred unload can delete through
             // the instance that actually loaded the handle.
-            let mut loaded_muna: Option<Arc<Muna>> = None;
             let state = match outcome {
                 Ok(Loaded { signature, muna, download, load, build }) => {
                     if let Some(events) = &inner.load_events {
@@ -637,7 +664,6 @@ impl ModelRegistry {
                         load_time_ms = %format!("{:.0}", load.as_secs_f64() * 1000.0),
                         "model ready"
                     );
-                    loaded_muna = Some(muna.clone());
                     ModelState::Ready(Arc::new(ReadyModel {
                         lease: inner.lease.as_ref().and_then(|supervisor| {
                             let assigned = supervisor.devices_for(&tag)?;
@@ -669,19 +695,15 @@ impl ModelRegistry {
             if let Some(mut slot) = inner.models.get_mut(&tag) {
                 if slot.unload_requested {
                     delete_after_load = true;
-                } else {
-                    slot.state = state;
-                    let _ = slot.watch.send(());
+                    if let ModelState::Ready(model) = &state {
+                        model.execution.retire();
+                    }
                 }
+                slot.state = state;
+                let _ = slot.watch.send(());
             }
             if delete_after_load {
-                // Removing the slot drops the watch sender; waiters re-read
-                // the map, find it vacant, and re-warm organically if they
-                // still want the model.
-                if let Some(muna) = loaded_muna {
-                    delete_predictor(&muna, &tag).await;
-                }
-                inner.models.remove(&tag);
+                registry.unload(&tag).await;
             }
             // Ready, Failed, or gone: all three are reportable transitions.
             inner.notifications.status_changed();
@@ -689,15 +711,15 @@ impl ModelRegistry {
     }
 }
 
-async fn delete_predictor(muna: &Arc<Muna>, tag: &str) {
+async fn delete_predictor(muna: &Arc<Muna>, tag: &str) -> bool {
     let delete_muna = muna.clone();
     let delete_tag = tag.to_string();
     let result = predict::run(None, move || async move {
         delete_muna.predictions.delete(&delete_tag).await
     }).await;
     match result {
-        Ok(_) => tracing::info!(tag = %tag, "model unloaded"),
-        Err(e) => tracing::warn!(tag = %tag, error = %e, "failed to unload predictor"),
+        Ok(_) => { tracing::info!(tag = %tag, "model unloaded"); true }
+        Err(e) => { tracing::warn!(tag = %tag, error = %e, "failed to unload predictor"); false }
     }
 }
 

@@ -167,10 +167,10 @@ impl CacheTracker {
         if let Some(task) = downloads.remove(tag) {
             task.abort();
         }
-        self.states.remove(tag);
+        let changed = self.states.remove(tag).is_some();
         self.prepared.forget(tag);
         self.preparation.forget(tag);
-        self.notifications.status_changed();
+        if changed { self.notifications.status_changed(); }
     }
 
     /// Snapshot every tracked tag for status reporting.

@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use muna::beta::adapters::{
     AnthropicMessagesAdapter, OpenAICompletionsAdapter, OpenAIDepthAdapter,
     OpenAIEmbeddingsAdapter, OpenAIImageEditAdapter, OpenAIImageGenerationAdapter,
-    OpenAIModel3DAdapter, OpenAITranscriptionsAdapter,
+    OpenAIModel3DAdapter, OpenAISpeechAdapter, OpenAITranscriptionsAdapter,
 };
 use muna::client::{MunaError, Result};
 use muna::Signature;
@@ -29,6 +29,7 @@ pub(crate) struct Adapters {
     depth: Slot<OpenAIDepthAdapter>,
     model3d: Slot<OpenAIModel3DAdapter>,
     transcriptions: Slot<OpenAITranscriptionsAdapter>,
+    speech: Slot<OpenAISpeechAdapter>,
 }
 
 impl Adapters {
@@ -43,6 +44,7 @@ impl Adapters {
             depth: OnceLock::new(),
             model3d: OnceLock::new(),
             transcriptions: OnceLock::new(),
+            speech: OnceLock::new(),
         }
     }
 
@@ -88,6 +90,12 @@ impl Adapters {
         })
     }
 
+    pub fn speech(&self) -> Result<Arc<OpenAISpeechAdapter>> {
+        cached(&self.speech, || {
+            OpenAISpeechAdapter::from_signature(&self.signature)
+        })
+    }
+
     pub fn transcriptions(&self) -> Result<Arc<OpenAITranscriptionsAdapter>> {
         cached(&self.transcriptions, || {
             OpenAITranscriptionsAdapter::from_signature(&self.signature)
@@ -108,6 +116,44 @@ fn cached<T>(slot: &Slot<T>, create: impl FnOnce() -> Option<T>) -> Result<Arc<T
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn speech_adapter_caches_annotated_fixed_voice_signatures() {
+        let signature: Signature = serde_json::from_value(serde_json::json!({
+            "inputs":[
+                {
+                    "name": "text",
+                    "dtype": "string",
+                    "denotation": "openai.audio.speech.input"
+                },
+                {
+                    "name": "delivery",
+                    "dtype": "string",
+                    "optional": true,
+                    "denotation": "openai.audio.speech.instructions"
+                }
+            ],
+            "outputs":[
+                {
+                    "name": "audio",
+                    "dtype": "float32",
+                    "denotation": "audio",
+                    "sampleRate": 24000
+                }
+            ]
+        })).unwrap();
+        let adapters = Adapters::new(signature.clone());
+        let first = adapters.speech().unwrap();
+        assert!(Arc::ptr_eq(&first, &adapters.speech().unwrap()));
+        assert!(first.voice.is_none());
+        assert_eq!(first.instructions.as_ref().unwrap().name, "delivery");
+        let mut unannotated = signature;
+        unannotated.inputs[0].denotation = None;
+        let unsupported = Adapters::new(unannotated);
+        for _ in 0..2 {
+            assert!(matches!(unsupported.speech(), Err(MunaError::InvalidInput(_))));
+        }
+    }
 
     #[test]
     fn model3d_adapter_is_cached_for_the_signature() {

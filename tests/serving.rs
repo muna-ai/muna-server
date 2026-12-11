@@ -155,25 +155,20 @@ async fn drain_directive_and_undrain() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn standalone_drain_endpoint() {
-    // Managed heartbeats authoritatively set the drain flag, so a stub sending
-    // drain=false can undo /drain before its status is observed. Exercise the
-    // local endpoint without a competing control-plane directive.
+async fn node_has_no_http_drain_endpoint() {
     let server = ServerGuard::spawn_standalone().await;
     let client = reqwest::Client::new();
     let status_url = format!("{}/status", server.url());
     let response = client
         .post(format!("{}/drain", server.url()))
         .send().await.unwrap();
-    assert_eq!(response.status(), 200);
+    assert_eq!(response.status(), 404);
     let status: Value = client.get(&status_url).send().await.unwrap().json().await.unwrap();
-    assert_eq!(status["draining"], json!(true));
-    let response = client
-        .post(format!("{}/v1/chat/completions", server.url()))
-        .json(&json!({ "model": TAG_CHAT, "messages": [] }))
-        .send().await.unwrap();
-    assert_eq!(response.status(), 503);
-    assert!(response.headers().contains_key("Retry-After"));
+    assert_eq!(status["draining"], json!(false));
+    let stub = StubControlPlane::start().await;
+    let managed = ServerGuard::spawn_with_models(&stub, &[]).await;
+    let response = client.post(format!("{}/drain", managed.url())).send().await.unwrap();
+    assert_eq!(response.status(), 404);
 }
 
 /// Managed inference may neither eager-load pinned models nor lazy-load on a

@@ -33,7 +33,12 @@ from typing import Annotated, Iterator
 
 @compile(
     tag="@muna/test-openai-tools",
-    access="unlisted"
+    access="unlisted",
+    targets=[
+        "arm64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc"
+    ]
 )
 def tools_chat(
     messages: Annotated[

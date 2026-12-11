@@ -1,5 +1,6 @@
 ## 0.0.42
-*INCOMPLETE*
++ Added support for `extra_body` arguments in OpenAI and Anthropic endpoint handlers.
++ Upgraded `muna` to 0.0.44.
 
 ## 0.0.41
 + Improved resource download speeds when caching new models to the disk.

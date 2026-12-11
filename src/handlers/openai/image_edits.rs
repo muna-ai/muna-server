@@ -13,12 +13,13 @@ use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use muna::beta::adapters::{
-    Adapter, DepthFormat, OpenAIDepthOptions, OpenAIImageOptions,
-    OpenAIModel3DOptions,
+    Adapter, DepthFormat, Extra, OpenAIDepthOptions, OpenAIImageOptions, OpenAIModel3DOptions,
 };
 use muna::beta::openai::ImageEditParams;
 
+use crate::handlers::body::DeviceSelection;
 use crate::handlers::error::{AppError, Json};
+use crate::handlers::multipart;
 use crate::serving::predict;
 use crate::serving::stats::{PredictionSample, SampleDetail};
 use crate::state::AppState;
@@ -30,8 +31,15 @@ pub(crate) async fn image_edits(
     if state.is_draining() {
         return Err(AppError::unavailable("node is draining".into(), 30));
     }
+    let multipart = request.multipart;
     let (mut params, urls) = request.into_params()?;
     let model = state.inference_model(&params.model).await?;
+    if multipart {
+        params.extra_body = Some(multipart::decode_extra(
+            params.extra_body.take().unwrap_or_default(),
+            &model.signature,
+        )?);
+    }
     let depth = model
         .signature
         .outputs
@@ -82,14 +90,35 @@ pub(crate) async fn image_edits(
             .unwrap_or(muna::beta::openai::ImageSize::Auto)
             .dimensions();
         let inputs = if let Some(adapter) = &depth_adapter {
-            adapter.inputs(params.image, params.prompt, params.n, width, height)?
+            adapter.inputs(
+                params.image,
+                params.prompt,
+                params.n,
+                width,
+                height,
+                params.extra_body.as_ref(),
+            )?
         } else if let Some(adapter) = &model3d_adapter {
-            adapter.inputs(params.image, params.prompt, params.n, width, height)?
+            adapter.inputs(
+                params.image,
+                params.prompt,
+                params.n,
+                width,
+                height,
+                params.extra_body.as_ref(),
+            )?
         } else {
             image_adapter
                 .as_ref()
                 .expect("image adapter selected")
-                .inputs(params.image, params.prompt, params.n, width, height)?
+                .inputs(
+                    params.image,
+                    params.prompt,
+                    params.n,
+                    width,
+                    height,
+                    params.extra_body.as_ref(),
+                )?
         };
         let prediction = muna
             .predictions
@@ -133,8 +162,9 @@ pub(crate) async fn image_edits(
 }
 
 #[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct ImageEditsRequest {
+    #[serde(flatten)]
+    _device_selection: DeviceSelection,
     model: String,
     prompt: String,
     images: Vec<ImageReference>,
@@ -144,6 +174,10 @@ pub(crate) struct ImageEditsRequest {
     output_compression: Option<i32>,
     background: Option<String>,
     response_format: Option<String>,
+    #[serde(flatten)]
+    extra: Extra,
+    #[serde(skip)]
+    multipart: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -207,6 +241,7 @@ impl ImageEditsRequest {
             output_format: self.output_format,
             output_compression: self.output_compression,
             background: self.background,
+            extra_body: (!self.extra.is_empty()).then_some(self.extra),
             ..Default::default()
         };
         Ok((
@@ -245,6 +280,7 @@ impl<S: Send + Sync> FromRequest<S> for ImageEditsRequest {
             .await
             .map_err(|error| bad(&error.to_string()))?;
         let mut fields = serde_json::Map::new();
+        let mut extra = Extra::new();
         let mut images = Vec::new();
         while let Some(field) = multipart
             .next_field()
@@ -270,7 +306,7 @@ impl<S: Send + Sync> FromRequest<S> for ImageEditsRequest {
                 }));
                 continue;
             }
-            if !matches!(
+            let standard = matches!(
                 name.as_str(),
                 "model"
                     | "prompt"
@@ -280,9 +316,7 @@ impl<S: Send + Sync> FromRequest<S> for ImageEditsRequest {
                     | "output_compression"
                     | "background"
                     | "response_format"
-            ) {
-                return Err(bad(&format!("Unsupported image edit field `{name}`.")));
-            }
+            );
             if fields.contains_key(&name) || field.file_name().is_some() {
                 return Err(bad(&format!(
                     "Duplicate or invalid image edit field `{name}`."
@@ -292,6 +326,10 @@ impl<S: Send + Sync> FromRequest<S> for ImageEditsRequest {
                 .text()
                 .await
                 .map_err(|error| AppError::multipart(error.status(), error.body_text()))?;
+            if !standard {
+                multipart::insert_extra(&mut extra, &name, value)?;
+                continue;
+            }
             let value = if matches!(name.as_str(), "n" | "output_compression") {
                 serde_json::Value::from(
                     value
@@ -304,8 +342,11 @@ impl<S: Send + Sync> FromRequest<S> for ImageEditsRequest {
             fields.insert(name, value);
         }
         fields.insert("images".into(), serde_json::Value::Array(images));
-        serde_json::from_value(serde_json::Value::Object(fields))
-            .map_err(|error| bad(&error.to_string()))
+        let mut request: Self = serde_json::from_value(serde_json::Value::Object(fields))
+            .map_err(|error| bad(&error.to_string()))?;
+        request.extra = extra;
+        request.multipart = true;
+        Ok(request)
     }
 }
 
@@ -345,7 +386,7 @@ mod tests {
     fn parses_scalar_prompt_and_multiple_image_references() {
         let request: ImageEditsRequest = serde_json::from_value(json!({
             "model": "owner/albedo", "prompt": "", "n": 2, "size": "512x512",
-            "response_format": "b64_json", "images": [
+            "response_format": "b64_json", "budget":96, "options":{"enabled":true}, "images": [
                 {"image_url": "data:image/png;base64,Zmlyc3Q="},
                 {"image_url": "https://example.com/second.png"}
             ]
@@ -357,6 +398,12 @@ mod tests {
         assert_eq!(params.model, "@owner/albedo");
         assert_eq!(params.prompt.as_deref(), Some(""));
         assert_eq!(params.n, Some(2));
+        assert_eq!(
+            params.extra_body.as_ref().unwrap(),
+            json!({"budget":96,"options":{"enabled":true}})
+                .as_object()
+                .unwrap()
+        );
         assert_eq!(params.size.unwrap().dimensions(), (Some(512), Some(512)));
         assert_eq!(
             urls,
@@ -376,13 +423,11 @@ mod tests {
             ("n", json!("2")),
             ("output_compression", json!(101)),
             ("output_format", json!("invalid")),
-            ("mask", json!({})),
             ("devices", json!([0])),
             ("response_format", json!("url")),
             ("images", json!([])),
             ("images", json!([{"file_id":"file-123"}])),
             ("images", json!([{"image_url":""}])),
-            ("image", json!("legacy")),
         ] {
             let mut body = valid.clone();
             body[field] = value;
@@ -408,6 +453,8 @@ mod tests {
             "--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nowner/depth\r\n",
             "--test\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n\r\n",
             "--test\r\nContent-Disposition: form-data; name=\"output_format\"\r\n\r\nply\r\n",
+            "--test\r\nContent-Disposition: form-data; name=\"budget\"\r\n\r\n96\r\n",
+            "--test\r\nContent-Disposition: form-data; name=\"label\"\r\n\r\n00123\r\n",
             "--test\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\nimage bytes\r\n",
             "--test--\r\n"
         );
@@ -422,6 +469,17 @@ mod tests {
         let (params, images) = parsed.into_params().ok().unwrap();
         assert_eq!(params.output_format.as_deref(), Some("ply"));
         assert_eq!(images.len(), 1);
+        let signature: muna::Signature = serde_json::from_value(json!({"inputs":[
+            {"name":"budget","dtype":"int32"},{"name":"label","dtype":"string"}
+        ],"outputs":[]}))
+        .unwrap();
+        let extra = multipart::decode_extra(params.extra_body.unwrap(), &signature)
+            .ok()
+            .unwrap();
+        assert_eq!(
+            serde_json::Value::Object(extra),
+            json!({"budget":96,"label":"00123"})
+        );
         let duplicate = body.replace(
             "--test--",
             "--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nother\r\n--test--",

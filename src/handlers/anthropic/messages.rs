@@ -38,8 +38,10 @@ pub(crate) async fn messages(
     let ChatBody {
         stream: streaming,
         mut params,
+        extra,
         ..
     } = body;
+    params.extra_body = (!extra.is_empty()).then_some(extra);
     let model = state.inference_model(&params.model).await?;
     params.acceleration = Some(model.acceleration());
     params.devices = model.device_handles()?;
@@ -60,7 +62,7 @@ pub(crate) async fn messages(
         // The guard rides with the pump onto the blocking thread and is
         // released once the native stream is dropped.
         let mut rx = predict::stream_model(model.clone(), guard, move |observation| async move {
-            let inputs = adapter.inputs(&params)?;
+            let inputs = adapter.inputs(&params, params.extra_body.as_ref())?;
             let predictions = muna
                 .predictions
                 .stream(
@@ -71,7 +73,9 @@ pub(crate) async fn messages(
                     Some(true),
                 )
                 .await?;
-            adapter.adapt(Box::pin(observation.wrap(predictions)), None).await
+            adapter
+                .adapt(Box::pin(observation.wrap(predictions)), None)
+                .await
         });
         // Commit the response status on the first item. Failures raised
         // before the predictor's first output (context length, malformed
@@ -128,7 +132,10 @@ pub(crate) async fn messages(
         .await?;
         // Non-streamed messages record `Unary`: whole-response latency has
         // no first-yield boundary and must not fatten the TTFT percentiles.
-        model.stats.performance.unary("", &serde_json::Value::Null, dispatched.elapsed());
+        model
+            .stats
+            .performance
+            .unary("", &serde_json::Value::Null, dispatched.elapsed());
         model.stats.telemetry.record(PredictionSample {
             at: Instant::now(),
             queue_wait,

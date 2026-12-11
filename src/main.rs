@@ -4,7 +4,7 @@
 */
 
 use std::future::IntoFuture;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,6 +38,9 @@ const LOOP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
     about = "Muna prediction server."
 )]
 struct Cli {
+    /// IP address the HTTP server binds to.
+    #[arg(long, default_value = "0.0.0.0", env = "MUNA_SERVER_HOST")]
+    host: IpAddr,
     /// Port the HTTP server listens on.
     #[arg(long, default_value = "8000", env = "PORT")]
     port: u16,
@@ -169,7 +172,7 @@ async fn serve(cli: &Cli) -> Result<(), String> {
         router.with_state(state.clone())
     };
     // Bind listener
-    let addr = SocketAddr::from(([0, 0, 0, 0], cli.port));
+    let addr = SocketAddr::new(cli.host, cli.port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| format!("failed to bind {addr}: {e}"))?;
@@ -194,11 +197,7 @@ async fn serve(cli: &Cli) -> Result<(), String> {
         tracing::warn!("background loops did not exit in time");
     }
     // Withdraw predictor registrations before stopping their coordinator.
-    let unload = async {
-        for (tag, _) in state.registry.snapshot() {
-            state.registry.unload(&tag).await;
-        }
-    };
+    let unload = control::heartbeat::retire_all(&state);
     if tokio::time::timeout(DRAIN_TIMEOUT, unload).await.is_err() {
         tracing::warn!("predictor unload exceeded shutdown deadline");
     }

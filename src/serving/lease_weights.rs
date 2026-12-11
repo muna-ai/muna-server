@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 fn metric(model: &ReadyModel) -> PerformanceMetric {
     if model.adapters.completions().is_ok() || model.adapters.messages().is_ok() {
         PerformanceMetric::OutputTokensPerSecond
-    } else if model.adapters.transcriptions().is_ok() {
+    } else if model.adapters.transcriptions().is_ok() || model.adapters.speech().is_ok() {
         PerformanceMetric::AudioSecondsPerSecond
     } else if model.adapters.embeddings().is_ok() {
         PerformanceMetric::EmbeddingTokensPerSecond

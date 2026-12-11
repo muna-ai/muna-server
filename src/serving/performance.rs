@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use muna::beta::observers::{
-    GenerationObservation, Observer, OpenAICompletionObserver, OpenAIEmbeddingsObserver,
-    OpenAIImagesObserver, OpenAITranscriptionsObserver, Outcome,
+    GenerationObservation, Observer, OpenAICompletionObserver,
+    OpenAIEmbeddingsObserver, OpenAIImagesObserver,
+    OpenAITranscriptionsObserver, Outcome, SpeechObservation,
 };
 
 const CAPACITY: usize = 512;
@@ -184,6 +185,36 @@ impl PerformanceWindow {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Speech throughput uses native prediction time; service latency remains
+    /// the caller's elapsed time, including encoding. No buffered clip has TTFA.
+    pub(crate) fn speech(&self, observation: SpeechObservation, started: Instant) {
+        if observation.outcome != Outcome::Completed {
+            self.failure(started);
+            return;
+        }
+        self.record_since(
+            PerformanceMetric::JobsPerSecond,
+            1000.0 / observation.elapsed_ms,
+            started,
+            observation.elapsed_ms,
+            None,
+            1.0,
+        );
+        if let (Some(seconds), Some(rate)) = (
+            observation.duration_seconds,
+            observation.audio_seconds_per_second,
+        ) {
+            self.record_since(
+                PerformanceMetric::AudioSecondsPerSecond,
+                rate,
+                started,
+                observation.elapsed_ms,
+                None,
+                seconds,
+            );
         }
     }
 
@@ -375,6 +406,59 @@ mod tests {
     use super::*;
     use muna::types::Value as NativeValue;
     use serde_json::json;
+
+    fn speech_observation(outcome: Outcome) -> SpeechObservation {
+        SpeechObservation {
+            outcome,
+            duration_seconds: Some(4.0),
+            native_latency_ms: Some(1000.0),
+            elapsed_ms: 2000.0,
+            rtf: Some(0.25),
+            audio_seconds_per_second: Some(4.0),
+        }
+    }
+
+    #[test]
+    fn speech_records_native_audio_rate_and_separate_service_latency() {
+        let window = PerformanceWindow::default();
+        let started = Instant::now() - Duration::from_secs(2);
+        for _ in 0..5 {
+            window.speech(speech_observation(Outcome::Completed), started);
+        }
+        let measured = window.measure_since(started, PerformanceMetric::AudioSecondsPerSecond);
+        assert_eq!(measured.samples, 5);
+        assert_eq!(measured.rate, 4.0);
+        assert_eq!(measured.work, 4.0);
+        assert_eq!(measured.latency_ms, 2000.0);
+        assert_eq!(measured.ttft_ms, 0.0);
+        let jobs = window.measure_since(started, PerformanceMetric::JobsPerSecond);
+        assert_eq!(jobs.samples, 5);
+        assert_eq!(jobs.rate, 0.5);
+        assert_eq!(window.summarize().len(), 2);
+        assert!(!window.summarize().iter().any(|sample| {
+            sample.metric == PerformanceMetric::GenerationTokensPerSecond
+        }));
+        assert_eq!(window.measure_since(started + Duration::from_millis(1),
+            PerformanceMetric::AudioSecondsPerSecond).samples, 0);
+    }
+
+    #[test]
+    fn speech_failures_and_missing_native_timing_never_report_healthy_audio_rates() {
+        let window = PerformanceWindow::default();
+        let started = Instant::now();
+        for outcome in [Outcome::Failed, Outcome::Incomplete] {
+            window.speech(speech_observation(outcome), started);
+        }
+        let mut missing = speech_observation(Outcome::Completed);
+        missing.native_latency_ms = None;
+        missing.audio_seconds_per_second = None;
+        missing.rtf = None;
+        window.speech(missing, started);
+        let measured = window.measure_since(started, PerformanceMetric::AudioSecondsPerSecond);
+        assert_eq!(measured.samples, 0);
+        assert_eq!(measured.failures, 2);
+        assert_eq!(window.measure_since(started, PerformanceMetric::JobsPerSecond).samples, 1);
+    }
 
     #[test]
     fn metrics_have_independent_sample_floors_and_units() {

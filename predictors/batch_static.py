@@ -36,7 +36,12 @@ from typing import Annotated
 
 @compile(
     tag="@muna/test-batch-static",
-    access="unlisted"
+    access="unlisted",
+    targets=[
+        "arm64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc"
+    ]
 )
 def batch_static(
     items: Annotated[list[str], Parameter.Generic(

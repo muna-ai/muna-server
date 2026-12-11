@@ -5,7 +5,7 @@
 
 //! HTTP surface, one module per route (API families grouped by protocol):
 //!
-//! - [`health`], [`status`], [`drain`]: operational endpoints consumed by supervisors and the control plane.
+//! - [`health`], [`status`]: operational endpoints consumed by supervisors and the control plane.
 //! - [`predictions`]: Muna-native prediction endpoint.
 //! - [`openai`]: OpenAI-compatible API.
 //! - [`anthropic`]: Anthropic-compatible API.
@@ -15,9 +15,9 @@
 
 mod anthropic;
 mod body;
-mod drain;
 mod error;
 mod health;
+mod multipart;
 mod not_found;
 mod openai;
 mod predictions;
@@ -46,7 +46,6 @@ pub(crate) fn router(mode: &ServerMode) -> Router<Arc<AppState>> {
         .route("/", get(health::health))
         .route("/health", get(health::health))
         .route("/status", get(status::status))
-        .route("/drain", post(drain::drain))
         // Muna remote prediction
         .route("/v1/predictions", post(predictions::predictions).layer(limit()));
     // Managed inference has one wire protocol. Adapters and usage observation
@@ -60,6 +59,7 @@ pub(crate) fn router(mode: &ServerMode) -> Router<Arc<AppState>> {
         .route("/v1/images/generations", post(openai::image_generations).layer(limit()))
         .route("/v1/images/edits", post(openai::image_edits).layer(limit()))
         .route("/v1/audio/transcriptions", post(openai::transcriptions).layer(limit()))
+        .route("/v1/audio/speech", post(openai::speech).layer(limit()))
         // Anthropic compatibility
         .route("/v1/messages", post(anthropic::messages).layer(limit()))
     } else {
@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(state.registry.snapshot().is_empty());
         for endpoint in ["/v1/chat/completions", "/v1/messages", "/v1/embeddings",
-            "/v1/images/generations", "/v1/images/edits", "/v1/audio/transcriptions"] {
+            "/v1/images/generations", "/v1/images/edits", "/v1/audio/transcriptions", "/v1/audio/speech"] {
             let response = client.post(format!("{base}{endpoint}"))
                 .json(&serde_json::json!({})).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{endpoint}");
@@ -147,7 +147,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
         for endpoint in ["/v1/chat/completions", "/v1/messages", "/v1/embeddings",
-            "/v1/images/generations", "/v1/images/edits", "/v1/audio/transcriptions"] {
+            "/v1/images/generations", "/v1/images/edits", "/v1/audio/transcriptions", "/v1/audio/speech"] {
             let response = client.post(format!("{base}{endpoint}"))
                 .json(&serde_json::json!({})).send().await.unwrap();
             assert_ne!(response.status(), StatusCode::NOT_FOUND, "{endpoint}");

@@ -89,6 +89,16 @@ async fn report(
                         if let Some(events) = &state.load_events {
                             events.acknowledge(&response.event_acks);
                         }
+                        // Fence admission even if the previous reconciliation
+                        // is still waiting for a native operation to finish.
+                        if !state.shutdown.is_cancelled() {
+                            let begin_drain = response.drain && !state.is_draining();
+                            state.set_draining(response.drain);
+                            if begin_drain {
+                                let state = state.clone();
+                                tokio::spawn(async move { retire_all(&state).await; });
+                            }
+                        }
                         goals.send_replace(Some(response));
                     }
                     break;
@@ -141,6 +151,19 @@ async fn reconcile(
 /// Diff the goal residency map against local state. Every arm is
 /// idempotent, so re-applying the same goal each beat is free.
 async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
+    let wildcard = reconcile.models.iter().any(|goal| goal.tag == "*");
+    if wildcard && (reconcile.models.len() != 1 ||
+        !matches!(reconcile.models[0].residency, Residency::None)) {
+        tracing::error!("invalid wildcard residency goal: only a single '*:none' directive is supported");
+        return;
+    }
+    if reconcile.drain { state.set_draining(true); }
+    if reconcile.drain || wildcard {
+        retire_all(state).await;
+        return;
+    }
+    // A newer response may already have fenced this older application.
+    if state.is_draining() || state.shutdown.is_cancelled() { return; }
     // Fence all superseded engines before waiting for any one drain. Status
     // collection remains independent and reports each old attempt's own hash.
     let changed: Vec<_> = reconcile.models.iter().filter(|descriptor| {
@@ -152,7 +175,7 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
         state.dispatcher.remove(&descriptor.tag);
     }
     for descriptor in &changed {
-        state.registry.unload(&descriptor.tag).await;
+        if !state.registry.unload(&descriptor.tag).await { return; }
         state.cache.forget(&descriptor.tag);
     }
     state.lease.retain_reservations(|tag| state.registry.devices(tag).is_some());
@@ -231,7 +254,7 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
         }
     }
     for descriptor in urgent_first(&reconcile.models) {
-        if state.shutdown.is_cancelled() {
+        if state.shutdown.is_cancelled() || state.is_draining() {
             return;
         }
         let tag = &descriptor.tag;
@@ -293,8 +316,8 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
                 // resources on disk. Individual prefetch files queue behind
                 // resources needed by process-tier models.
                 state.dispatcher.remove(tag);
-                state.registry.unload(tag).await;
-                if state.shutdown.is_cancelled() {
+                if !state.registry.unload(tag).await { continue; }
+                if state.shutdown.is_cancelled() || state.is_draining() {
                     return;
                 }
                 state.cache.ensure_cached(tag, cache_priority(descriptor));
@@ -303,7 +326,7 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
                 // Retirement only drops logical residency. Content-addressed
                 // resources remain available for a future deployment.
                 state.dispatcher.remove(tag);
-                state.registry.unload(tag).await;
+                if !state.registry.unload(tag).await { continue; }
                 state.cache.forget(tag);
                 state.keys.remove(tag);
                 state.devices.remove(tag);
@@ -311,14 +334,28 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
             }
         }
     }
-    // An unload may have waited across shutdown; never undo the final drain.
-    if state.shutdown.is_cancelled() {
-        return;
+}
+
+/// Retire every engine before waiting for any one of them. Dropping logical
+/// cache entries cancels staging, but preserves content-addressed files on disk.
+pub(crate) async fn retire_all(state: &Arc<AppState>) {
+    let mut tags: std::collections::HashSet<_> = state.registry.snapshot().into_iter()
+        .map(|(tag, _)| tag).collect();
+    tags.extend(state.cache.snapshot().into_iter().map(|(tag, _)| tag));
+    tags.extend(state.keys.iter().map(|entry| entry.key().clone()));
+    for tag in &tags {
+        state.registry.retire(tag);
+        state.dispatcher.remove(tag);
+        state.cache.forget(tag);
     }
-    if reconcile.drain != state.is_draining() {
-        tracing::info!(drain = reconcile.drain, "drain state changed by control plane");
-        state.set_draining(reconcile.drain);
-    }
+    futures_util::future::join_all(tags.iter().map(|tag| async move {
+        if state.registry.unload(tag).await {
+            state.keys.remove(tag);
+            state.devices.remove(tag);
+            state.policies.remove(tag);
+        }
+    })).await;
+    state.lease.retain_reservations(|tag| state.registry.devices(tag).is_some());
 }
 
 fn valid_devices(devices: Option<&[u32]>) -> bool {
@@ -364,6 +401,28 @@ mod tests {
             devices: None,
             policy: None
         }
+    }
+
+    #[tokio::test]
+    async fn empty_goals_are_noop_and_wildcards_only_allow_retirement() {
+        let _serial = crate::serving::lease::RUNTIME_TEST_LOCK.lock().unwrap();
+        let state = Arc::new(AppState::new(None, crate::state::ServerMode::Standalone).unwrap());
+        state.keys.insert("@test/local".into(), "key".into());
+        apply(&state, HeartbeatResponse::default()).await;
+        assert!(state.keys.contains_key("@test/local"));
+        for residency in [Residency::Process, Residency::Disk] {
+            apply(&state, HeartbeatResponse { models: vec![descriptor("*", residency)], ..Default::default() }).await;
+            assert!(state.registry.snapshot().is_empty());
+            assert!(state.cache.snapshot().is_empty());
+        }
+        apply(&state, HeartbeatResponse { drain: true, models: vec![descriptor("*", Residency::None)], ..Default::default() }).await;
+        assert!(state.is_draining());
+        assert!(!state.shutdown.is_cancelled(), "managed draining must keep reporting");
+        let mut process = descriptor("@test/new", Residency::Process);
+        process.devices = Some(vec![]);
+        apply(&state, HeartbeatResponse { models: vec![process], ..Default::default() }).await;
+        assert!(state.registry.snapshot().is_empty());
+        state.lease.shutdown().unwrap();
     }
 
     #[test]

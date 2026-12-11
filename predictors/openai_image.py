@@ -33,7 +33,12 @@ image = Image.open(BytesIO(image_response.content))
 
 @compile(
     tag="@muna/test-openai-image",
-    access="unlisted"
+    access="unlisted",
+    targets=[
+        "arm64-apple-darwin",
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc"
+    ]
 )
 def image_model(
     prompt: Annotated[

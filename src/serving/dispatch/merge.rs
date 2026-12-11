@@ -106,6 +106,7 @@ pub(super) fn split_results(
 
 fn slice_tensor_data(data: &TensorData, start: usize, end: usize) -> TensorData {
     match data {
+        TensorData::Float16(v) => TensorData::Float16(v[start..end].to_vec()),
         TensorData::Float32(v) => TensorData::Float32(v[start..end].to_vec()),
         TensorData::Float64(v) => TensorData::Float64(v[start..end].to_vec()),
         TensorData::Int8(v) => TensorData::Int8(v[start..end].to_vec()),
