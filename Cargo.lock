@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "corby"
 version = "0.0.1"
-source = "git+https://github.com/muna-ai/libcorby.git?branch=main#88dd7b9f7b06095d0c47bd3b71dcbb866b071825"
+source = "git+https://github.com/muna-ai/libcorby.git?branch=main#c2506e94f544a5828f5f76e8749fb19885d3b8e2"
 
 [[package]]
 name = "core-foundation"

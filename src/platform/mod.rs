@@ -9,11 +9,13 @@
 //! vendor shares (disk, RAM, process memory), so a new backend (ROCm/HIP,
 //! ...) is one file implementing one trait.
 
+mod corby_memory;
 mod cpu;
 #[cfg(target_os = "linux")]
 mod cuda;
 mod family;
 mod host;
+pub(crate) use corby_memory::default_corby_host_memory_bytes;
 pub(crate) use family::GpuFamily;
 pub(crate) use host::disk_space_bytes;
 #[cfg(target_os = "macos")]

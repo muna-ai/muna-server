@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 use corby::{Context, Runtime, RuntimeOptions, Tenancy, Work, CAP_COOPERATIVE};
 
+use crate::platform::default_corby_host_memory_bytes;
+
 #[derive(Clone)]
 pub(crate) struct RegistrantStats {
     pub device: i32,
@@ -36,8 +38,18 @@ pub(crate) struct LeaseSupervisor {
 impl LeaseSupervisor {
 
     pub(crate) fn new() -> Result<Self, String> {
-        let runtime = Runtime::start(RuntimeOptions::default())
-            .map_err(|e| format!("failed to start Corby runtime: {e}"))?;
+        let host_memory_limit_bytes = match std::env::var("MUNA_CORBY_HOST_MEMORY_LIMIT_BYTES") {
+            Ok(value) => value.parse::<u64>().map_err(|e| {
+                format!("invalid MUNA_CORBY_HOST_MEMORY_LIMIT_BYTES: {e}")
+            })?,
+            Err(std::env::VarError::NotPresent) => default_corby_host_memory_bytes(),
+            Err(e) => return Err(format!("invalid MUNA_CORBY_HOST_MEMORY_LIMIT_BYTES: {e}")),
+        };
+        let runtime = Runtime::start(RuntimeOptions {
+            host_memory_limit_bytes,
+            ..RuntimeOptions::default()
+        })
+        .map_err(|e| format!("failed to start Corby runtime: {e}"))?;
         Ok(Self {
             context: runtime.supervisor(),
             runtime: Mutex::new(runtime),

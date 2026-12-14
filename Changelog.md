@@ -1,5 +1,5 @@
 ## 0.0.43
-*INCOMPLETE*
++ Minor improvements.
 
 ## 0.0.42
 + Added support for `extra_body` arguments in OpenAI and Anthropic endpoint handlers.
