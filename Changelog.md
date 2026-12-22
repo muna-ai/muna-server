@@ -1,3 +1,6 @@
+## 0.0.45
+*INCOMPLETE*
+
 ## 0.0.44
 + Added `--verbose` flag (`MUNA_SERVER_VERBOSE`) for logging detailed predictor loading and sidecar timings.
 + Added logging for model preparation and load timings, and for prediction streams that end early.
