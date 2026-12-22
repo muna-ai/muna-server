@@ -11,13 +11,11 @@
 pub(crate) mod adapters;
 pub(crate) mod batch;
 pub(crate) mod cache;
+pub(crate) mod corby;
 pub(crate) mod dispatch;
 pub(crate) mod downloads;
-pub(crate) mod lease;
-pub(crate) mod lease_weights;
 mod load_gates;
 pub(crate) mod performance;
-pub(crate) mod optimizer;
 pub(crate) mod predict;
 pub(crate) mod preparation;
 pub(crate) mod prepared;

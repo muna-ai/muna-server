@@ -136,7 +136,6 @@ mod tests {
                 code: "gpu_initialization_failed".into(),
                 message: "CUDA error 35".into(),
             }),
-            strict_lease_priority: false,
             disk_free_mb: None,
             disk_total_mb: None,
             compute_architecture: Some("sm_90".into()),

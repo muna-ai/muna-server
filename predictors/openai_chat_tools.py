@@ -41,10 +41,10 @@ from typing import Annotated, Iterator
     ]
 )
 def tools_chat(
-    messages: Annotated[
-        list[Message],
-        Parameter.Generic(description="Messages comprising the chat conversation so far.")
-    ],
+    messages: Annotated[list[Message], Annotations.ChatMessages(
+        description="Messages comprising the chat conversation so far.",
+        context_length=4_096
+    )],
     *,
     tools: Annotated[
         list[dict],

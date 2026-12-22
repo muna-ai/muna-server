@@ -150,20 +150,11 @@ mod tests {
     use super::*;
 
     fn param(name: &str, dtype: Dtype, batch: Option<BatchConfig>) -> Parameter {
-        Parameter {
-            name: name.into(),
-            dtype: Some(dtype),
-            description: None,
-            denotation: None,
-            optional: None,
-            enumeration: None,
-            schema: None,
-            min: None,
-            max: None,
-            sample_rate: None,
-            context_length: None,
-            batch,
-        }
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "dtype": dtype,
+            "batch": batch,
+        })).unwrap()
     }
 
     fn signature(inputs: Vec<Parameter>) -> Signature {

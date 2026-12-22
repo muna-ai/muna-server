@@ -7,7 +7,7 @@ use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use muna::client::{
@@ -123,10 +123,12 @@ impl Client for ServerClient {
 
     async fn request(&self, input: RequestInput) -> Result<serde_json::Value> {
         let base = input.base_url.as_deref().unwrap_or(self.url());
-        let resolving = input.path == "/predictions" && input.method == reqwest::Method::POST &&
-            base.trim_end_matches('/') == self.url().trim_end_matches('/') &&
-            self.preparation.as_ref().is_some_and(|(tag, _)|
-                input.body.as_ref().and_then(|body| body.get("tag")).and_then(|tag| tag.as_str()) == Some(tag.as_str()));
+        let started = Instant::now();
+        let prediction_tag = (input.path == "/predictions" && input.method == reqwest::Method::POST &&
+            base.trim_end_matches('/') == self.url().trim_end_matches('/'))
+            .then(|| input.body.as_ref()?.get("tag")?.as_str().map(str::to_owned))
+            .flatten();
+        let resolving = self.preparation.as_ref().is_some_and(|(tag, _)| prediction_tag.as_ref() == Some(tag));
         let entry = self.deployment.as_ref().and_then(|cache| cache.entry(&input, self.url()));
         let cached = match (&self.deployment, &entry) {
             (Some(cache), Some(path)) => cache.read(path, &input).await,
@@ -141,6 +143,14 @@ impl Client for ServerClient {
             if let (Some(cache), Some(path), Ok(body)) = (&self.deployment, entry, &response) {
                 cache.write(&path, body).await;
             }
+        }
+        if let Some(tag) = prediction_tag {
+            tracing::info!(
+                %tag, transport_cache_hit = !fetched,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                ok = response.is_ok(),
+                "prediction metadata resolved"
+            );
         }
         if resolving {
             if let Some((tag, tracker)) = &self.preparation {

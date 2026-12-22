@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use dashmap::DashMap;
 use muna::types::{Acceleration, Device, Prediction, Signature, Value};
 use muna::Muna;
+use tracing::Instrument;
 
 use crate::serving::prepared::PreparedModels;
 use crate::serving::preparation::{FailureStage, PreparationTracker};
@@ -27,8 +28,7 @@ use crate::notifications::NotificationCenter;
 use crate::serving::batch::BatchPlan;
 use crate::serving::predict;
 use crate::serving::stats::ModelStats;
-use crate::state::{DeviceStore, KeyStore, PolicyStore};
-use crate::serving::lease::{BusyGuard, LeaseSupervisor, ModelLease};
+use crate::state::{DeviceStore, KeyStore};
 
 /// How long a request waits on a `Loading` model before giving up with 429.
 const HOLD_THRESHOLD: Duration = Duration::from_secs(10);
@@ -55,7 +55,6 @@ pub(crate) struct ReadyModel {
     pub key_hash: Option<String>,
     /// Native execution must drain before this assignment can be retired.
     pub execution: Arc<ModelExecution>,
-    pub lease: Option<ModelLease>,
     /// When the load completed (reported as the model's `created` age by
     /// the OpenAI-compatible `/v1/models` handler).
     pub loaded_at: Instant,
@@ -76,25 +75,15 @@ pub(crate) struct ReadyModel {
     pub build: Option<String>,
 }
 
-/// Busy intent drops before the execution read lock permits engine deletion.
+/// Holds the execution read lock, so engine deletion waits for native work.
 pub(crate) struct ModelAdmission {
-    _busy: Option<BusyGuard>,
-    _activity: ModelActivity,
     _execution: tokio::sync::OwnedRwLockReadGuard<()>,
-}
-
-// Admissions may be nested; the controller uses only the nonzero signal.
-struct ModelActivity(Arc<ModelStats>);
-impl Drop for ModelActivity {
-    fn drop(&mut self) { self.0.active_admissions.fetch_sub(1, Ordering::Relaxed); }
 }
 
 impl ReadyModel {
     pub(crate) async fn admit(&self) -> Result<ModelAdmission, muna::MunaError> {
         let execution = self.execution.enter().await?;
-        let busy = self.lease.as_ref().map(|lease| lease.enter()).transpose()?;
-        self.stats.active_admissions.fetch_add(1, Ordering::Relaxed);
-        Ok(ModelAdmission { _busy: busy, _execution: execution, _activity: ModelActivity(self.stats.clone()) })
+        Ok(ModelAdmission { _execution: execution })
     }
 
     pub(crate) fn acceleration(&self) -> Acceleration {
@@ -243,8 +232,6 @@ struct RegistryInner {
     load_events: Option<Arc<crate::control::events::LoadEvents>>,
     /// Device memory source for the load-time VRAM delta.
     platform: Arc<dyn Platform>,
-    lease: Option<Arc<LeaseSupervisor>>,
-    policies: PolicyStore,
 }
 
 impl ModelRegistry {
@@ -260,44 +247,19 @@ impl ModelRegistry {
         pinned: Option<HashSet<String>>,
         notifications: Arc<NotificationCenter>,
         platform: Arc<dyn Platform>,
-        lease: Option<Arc<LeaseSupervisor>>,
-        policies: PolicyStore,
         preparation: PreparationTracker,
         prepared: PreparedModels
     ) -> Self {
         let identities = keys.clone();
-        let load_lease = lease.clone();
-        let load_policies = policies.clone();
         let loader: Loader = Arc::new(move |tag, devices| {
             prepared.set_process(&tag, true);
             let key = keys.get(&tag).map(|entry| entry.value().clone());
-            let lease = load_lease.clone();
             let preparation = preparation.clone();
             let prepared = prepared.clone();
-            let dedicated = load_policies.get(&tag).is_some_and(|p| p.dedicated);
-            Box::pin(async move {
-                let loaded = load_model(&tag, key, devices.clone(), preparation, prepared).await?;
-                if let Some(lease) = &lease {
-                    // CPU predictors need no device registration. Managed GPU
-                    // assignments always require an exact Corby group match.
-                    if let Some(assigned) = devices.clone().filter(|ids| !ids.is_empty()).or_else(|| lease.devices_for(&tag)) {
-                        if let Err(error) = lease.configure(&tag, &assigned, dedicated) {
-                            delete_predictor(&loaded.muna, &tag).await;
-                            return Err(error);
-                        }
-                    } else if dedicated {
-                        delete_predictor(&loaded.muna, &tag).await;
-                        return Err("Dedicated predictors must register with Corby.".into());
-                    }
-                }
-                Ok(loaded)
-            })
+            Box::pin(async move { load_model(&tag, key, devices, preparation, prepared).await })
         });
         let mut registry = Self::with_loader(loader, devices, pinned, notifications, platform);
-        let inner = Arc::get_mut(&mut registry.inner).unwrap();
-        inner.lease = lease;
-        inner.keys = identities;
-        inner.policies = policies;
+        Arc::get_mut(&mut registry.inner).unwrap().keys = identities;
         registry
     }
 
@@ -321,9 +283,7 @@ impl ModelRegistry {
                 last_load_secs: AtomicU64::new(DEFAULT_LOAD_SECS),
                 notifications,
                 load_events: None,
-                platform,
-                lease: None,
-                policies: Arc::new(DashMap::new())
+                platform
             })
         }
     }
@@ -602,8 +562,10 @@ impl ModelRegistry {
         let inner = self.inner.clone();
         let registry = self.clone();
         let loading = (inner.loader)(tag.clone(), devices.clone());
+        let span = tracing::info_span!("model_load", load_id = %uuid::Uuid::new_v4(), tag = %tag);
         tokio::spawn(async move {
             let start = Instant::now();
+            tracing::info!(?devices, "model load started");
             // Measured over the assigned devices only, so a concurrent load
             // on other GPUs does not pollute this model's delta.
             let memory_used_mb = || match &devices {
@@ -614,6 +576,7 @@ impl ModelRegistry {
             // other's allocation, inflating admission budgets after a restart.
             // Resource downloads run independently in the preparation scheduler.
             let _memory_isolation = inner.load_gates.enter(devices.as_deref()).await;
+            let gate_time = start.elapsed();
             let vram_before = memory_used_mb();
             let stats = Arc::new(ModelStats::new());
             let outcome = loading.await;
@@ -662,18 +625,13 @@ impl ModelRegistry {
                         tag = %tag,
                         download_time_ms = %format!("{:.0}", download.as_secs_f64() * 1000.0),
                         load_time_ms = %format!("{:.0}", load.as_secs_f64() * 1000.0),
+                        gate_ms = gate_time.as_millis() as u64,
+                        total_ms = start.elapsed().as_millis() as u64,
+                        ?build,
+                        ?devices,
                         "model ready"
                     );
                     ModelState::Ready(Arc::new(ReadyModel {
-                        lease: inner.lease.as_ref().and_then(|supervisor| {
-                            let assigned = supervisor.devices_for(&tag)?;
-                            Some(ModelLease {
-                                supervisor: supervisor.clone(),
-                                label: tag.clone(),
-                                devices: devices.clone().unwrap_or(assigned),
-                                dedicated: inner.policies.get(&tag).is_some_and(|p| p.dedicated),
-                            })
-                        }),
                         execution: Arc::default(),
                         key_hash: key_hash.clone(),
                         muna,
@@ -687,7 +645,7 @@ impl ModelRegistry {
                     }))
                 }
                 Err(error) => {
-                    tracing::error!(tag = %tag, error = %error, "model load failed");
+                    tracing::error!(tag = %tag, error = %error, total_ms = start.elapsed().as_millis() as u64, "model load failed");
                     ModelState::Failed { error, at: Instant::now(), key_hash }
                 }
             };
@@ -707,7 +665,7 @@ impl ModelRegistry {
             }
             // Ready, Failed, or gone: all three are reportable transitions.
             inner.notifications.status_changed();
-        });
+        }.instrument(span));
     }
 }
 
@@ -771,9 +729,13 @@ async fn load_model(
     // CUDA_VISIBLE_DEVICES is unset and every GPU on the node is the same
     // model (CUDA's fastest-first order then ties back to PCI bus order).
     let handles = devices.map(|ids| ids.into_iter().map(|index| Device::cuda(index as i32)).collect::<Vec<_>>());
+    let queued = Instant::now();
     predict::run(None, move || async move {
+        let started = Instant::now();
+        let queue_ms = started.duration_since(queued).as_millis() as u64;
+        tracing::info!(queue_ms, "predictor initialization started");
         let inputs = HashMap::from([("_".to_string(), Value::Null)]);
-        warm_muna.predictions.create(
+        let result = warm_muna.predictions.create(
             &warm_tag,
             Some(inputs),
             Some(acceleration),
@@ -782,7 +744,14 @@ async fn load_model(
             None,
             None,
             None
-        ).await
+        ).await;
+        tracing::info!(
+            queue_ms,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            ok = result.is_ok(),
+            "predictor initialization finished"
+        );
+        result
     }).await.map_err(|e| { preparation.failed(tag, FailureStage::Load); e.to_string() })?;
     preparation.cached(tag);
     let load = load_started.elapsed();
@@ -1076,7 +1045,6 @@ mod tests {
         assert_eq!(cpu.devices, Some(vec![]));
         assert_eq!(cpu.acceleration(), Acceleration::LocalCpu);
         assert!(cpu.device_handles().unwrap().unwrap().is_empty());
-        assert!(cpu.lease.is_none());
         // Unassigned tags load on the engine default.
         registry.warm("@test/other");
         assert_eq!(registry.devices("@test/other"), Some(None));

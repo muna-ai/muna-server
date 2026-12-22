@@ -22,7 +22,7 @@ async fn drain_fences_loading_slots_until_admission_is_restored() {
 
 #[tokio::test]
 async fn drain_retires_every_engine_before_waiting_and_unloads_in_parallel() {
-    let _serial = crate::serving::lease::RUNTIME_TEST_LOCK.lock().unwrap();
+    let _serial = crate::serving::corby::RUNTIME_TEST_LOCK.lock().unwrap();
     let mut state = crate::state::AppState::new(None, crate::state::ServerMode::Standalone).unwrap();
     let (registry, _) = registry(Duration::from_millis(20), false);
     state.registry = registry.clone();
@@ -56,7 +56,7 @@ async fn drain_retires_every_engine_before_waiting_and_unloads_in_parallel() {
     drop(active_a);
     tokio::time::timeout(Duration::from_secs(1), draining).await.unwrap().unwrap();
     assert!(registry.snapshot().is_empty());
-    state.lease.shutdown().unwrap();
+    state.corby.shutdown().unwrap();
 }
 
 #[tokio::test]

@@ -99,6 +99,7 @@ impl PreparedModels {
         key: Option<String>,
         progress: PreparationTracker
     ) -> Result<Arc<PreparedModel>, String> {
+        let started = Instant::now();
         let (slot, progress) = {
             let entry = self.slots.entry(tag.to_owned()).or_default();
             (entry.clone(), progress.scoped(tag))
@@ -106,6 +107,7 @@ impl PreparedModels {
         let mut snapshot = slot.run(async { Ok(slot.snapshot.lock().await) }).await.map_err(|error| error.to_string())?;
         if slot.cancellation.is_cancelled() { return Err("Model preparation retired.".into()); }
         if let Some(cached) = snapshot.as_ref().filter(|cached| cached.reusable(&key)) {
+            tracing::info!(%tag, snapshot_hit = true, elapsed_ms = started.elapsed().as_millis() as u64, "model disk preparation finished");
             return Ok(cached.model.clone());
         }
         let priority = slot.priority.clone();
@@ -117,12 +119,12 @@ impl PreparedModels {
             priority
         ).with_gpu_capacity(self.available_gpus));
         let client = Arc::new(Muna::with_client(transport.clone()));
-        let tag = tag.to_owned();
+        let prepare_tag = tag.to_owned();
         let preparation = slot.clone();
         let (prediction, signature) = predict::run(None, move || async move {
             preparation.run(async move {
                 let prediction = client.predictions.create(
-                    &tag,
+                    &prepare_tag,
                     Some(HashMap::<String, Value>::new()),
                     Some(Acceleration::LocalAuto),
                     None,
@@ -136,13 +138,14 @@ impl PreparedModels {
                 }
                 // Fetch the signature during disk preparation, outside the first
                 // inference's engine-load path. No native predictor is constructed.
-                let predictor = client.predictors.retrieve(&tag).await?
-                    .ok_or_else(|| muna::MunaError::Prediction(format!("predictor {tag} not found")))?;
+                let predictor = client.predictors.retrieve(&prepare_tag).await?
+                    .ok_or_else(|| muna::MunaError::Prediction(format!("predictor {prepare_tag} not found")))?;
                 Ok((prediction, predictor.signature))
             }).await
         }).await.map_err(|error| error.to_string())?;
         let model = Arc::new(PreparedModel { client: transport, prediction, signature });
         *snapshot = Some(Snapshot { key, at: Instant::now(), model: model.clone() });
+        tracing::info!(%tag, snapshot_hit = false, elapsed_ms = started.elapsed().as_millis() as u64, "model disk preparation finished");
         Ok(model)
     }
 

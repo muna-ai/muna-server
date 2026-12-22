@@ -317,6 +317,34 @@ pub(crate) struct Measurement {
     pub failures: usize,
 }
 
+/// Native progress shared with the HTTP body for routed stream diagnostics.
+#[derive(Default)]
+pub(crate) struct NativeStreamProgress {
+    pub first_frame: Option<Instant>,
+    pub last_frame: Option<Instant>,
+    pub completion_id: Option<String>,
+    pub outcome: Option<Outcome>,
+}
+
+impl NativeStreamProgress {
+    fn observe(&mut self, prediction: &Prediction) {
+        let now = Instant::now();
+        self.first_frame.get_or_insert(now);
+        self.last_frame = Some(now);
+        if self.completion_id.is_some() {
+            return;
+        }
+        self.completion_id = prediction.results.iter().flatten().find_map(|value| {
+            let muna::Value::Dict(fields) = value else {
+                return None;
+            };
+            let id = fields.get("id")?.as_str()?;
+            uuid::Uuid::parse_str(id.strip_prefix("chatcmpl-")?).ok()?;
+            Some(id.to_owned())
+        });
+    }
+}
+
 /// Lives on the producer thread. An adapter/client abandoning the native stream
 /// drops this without a successful outcome, so partial generations cannot win.
 pub(crate) struct NativeObservation {
@@ -324,6 +352,7 @@ pub(crate) struct NativeObservation {
     backpressured: Arc<AtomicBool>,
     started: Instant,
     observer: OpenAICompletionObserver,
+    progress: Option<Arc<Mutex<NativeStreamProgress>>>,
     complete: bool,
     failed: bool,
 }
@@ -338,9 +367,15 @@ impl NativeObservation {
             backpressured,
             started: Instant::now(),
             observer: OpenAICompletionObserver::default(),
+            progress: None,
             complete: false,
             failed: false,
         }
+    }
+
+    pub(crate) fn track_stream(mut self, progress: Arc<Mutex<NativeStreamProgress>>) -> Self {
+        self.progress = Some(progress);
+        self
     }
 
     pub(crate) fn wrap<S>(self, predictions: S) -> impl Stream<Item = Result<Prediction, MunaError>>
@@ -370,6 +405,9 @@ impl NativeObservation {
 
     fn observe(&mut self, prediction: &Prediction) {
         self.failed |= prediction.error.is_some();
+        if let Some(progress) = &self.progress {
+            progress.lock().unwrap().observe(prediction);
+        }
         self.observer =
             std::mem::take(&mut self.observer).observe(prediction, self.started.elapsed());
     }
@@ -384,6 +422,9 @@ impl Drop for NativeObservation {
         } else {
             Outcome::Incomplete
         };
+        if let Some(progress) = &self.progress {
+            progress.lock().unwrap().outcome = Some(outcome);
+        }
         if outcome == Outcome::Completed {
             self.stats.performance.jobs(self.started.elapsed());
         } else {

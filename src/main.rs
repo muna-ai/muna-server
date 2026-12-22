@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio_util::task::TaskTracker;
+use tracing_subscriber::EnvFilter;
 
 mod client;
 mod control;
@@ -44,6 +45,9 @@ struct Cli {
     /// Port the HTTP server listens on.
     #[arg(long, default_value = "8000", env = "PORT")]
     port: u16,
+    /// Log detailed SDK predictor loading and sidecar timings.
+    #[arg(short, long, env = "MUNA_SERVER_VERBOSE")]
+    verbose: bool,
     /// Control plane base URL. Enables the heartbeat loop and KV event relay.
     #[arg(long, env = "MUNA_SERVER_CONTROL_PLANE_URL")]
     control_plane_url: Option<String>,
@@ -76,14 +80,16 @@ fn main() {
 
 async fn async_main() {
     let _ = dotenvy::dotenv();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "muna_server=info".into()),
-        )
-        .init();
+    let cli = Cli::parse();
+    let mut filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "muna_server=info".into());
+    if cli.verbose {
+        filter = filter.add_directive("muna::prediction_load=debug".parse()
+            .expect("valid predictor logging directive"));
+    }
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    if let Err(e) = serve(&Cli::parse()).await {
+    if let Err(e) = serve(&cli).await {
         eprintln!("{e}");
         std::process::exit(1);
     }
@@ -161,8 +167,6 @@ async fn serve(cli: &Cli) -> Result<(), String> {
         loops.spawn(control::kv_relay::run(state.clone()));
         tracing::info!("control-plane mode: heartbeat + KV relay enabled");
     }
-    // Co-resident NanoSGL engines attach to the host-owned Corby runtime.
-    loops.spawn(serving::lease_weights::run(state.clone()));
     loops.close();
     tokio::spawn(watch_signals(state.clone()));
     let app = {
@@ -201,9 +205,8 @@ async fn serve(cli: &Cli) -> Result<(), String> {
     if tokio::time::timeout(DRAIN_TIMEOUT, unload).await.is_err() {
         tracing::warn!("predictor unload exceeded shutdown deadline");
     }
-    if let Err(error) = state.lease.shutdown() {
-        // Busy runtimes stay pinned; never revoke a lease from native work.
-        tracing::warn!(%error, "Corby runtime retained while engines drain");
+    if let Err(error) = state.corby.shutdown() {
+        tracing::warn!(%error, "Corby retained while engines drain");
     }
     Ok(())
 }

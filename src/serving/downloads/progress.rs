@@ -101,6 +101,8 @@ impl DownloadProgress {
         tracing::info!(
             file = %self.name,
             progress = %progress,
+            downloaded_bytes = done,
+            elapsed_ms = self.bar.elapsed().as_millis() as u64,
             speed = %format!("{speed_mb_s:.1} MB/s"),
             "{state}"
         );

@@ -28,6 +28,7 @@ use std::sync::Arc;
 
 use futures_util::StreamExt;
 use muna::MunaError;
+use tracing::Instrument;
 
 /// A model's sequential dispatch guard, or `None` for continuous models.
 ///
@@ -51,8 +52,9 @@ where
     T: Send + 'static,
 {
     let handle = tokio::runtime::Handle::current();
+    let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || {
-        let result = handle.block_on(op());
+        let result = handle.block_on(op().instrument(span));
         // Named so it outlives the invocation above and drops here, on the
         // blocking thread, after the predictor has returned.
         drop(guard);

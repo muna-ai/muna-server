@@ -304,7 +304,6 @@ mod tests {
 
     fn ready_model(plan: BatchPlan) -> Arc<ReadyModel> {
         Arc::new(ReadyModel {
-            lease: None,
             execution: Arc::default(),
             key_hash: None,
             muna: Arc::new(Muna::new(None, None)),

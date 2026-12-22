@@ -21,7 +21,6 @@ and usage propagation.
 # dependencies = ["muna"]
 # ///
 
-from hashlib import sha256
 from muna import compile, Parameter
 from muna.beta import Annotations
 from numpy import float32, ndarray, stack
@@ -45,7 +44,7 @@ class Usage(BaseModel):
 def embedding_model(
     texts: Annotated[
         list[str],
-        Parameter.Generic(description="Input texts to embed.")
+        Annotations.EmbeddingTexts(description="Input texts to embed.")
     ],
     *,
     dimensions: Annotated[int, Annotations.EmbeddingDims(
@@ -71,7 +70,9 @@ def embedding_model(
     return embeddings, Usage(prompt_tokens=tokens, total_tokens=tokens)
 
 def _embed(text: str, dimensions: int) -> ndarray:
-    seed = int.from_bytes(sha256(text.encode()).digest()[:4], "little")
+    seed = 0
+    for char in text:
+        seed = (seed * 31 + ord(char)) % 2_147_483_647
     rng = RandomState(seed)
     return rng.standard_normal(dimensions).astype(float32)
 

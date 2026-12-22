@@ -362,8 +362,11 @@ dependencies = [
 
 [[package]]
 name = "corby"
-version = "0.0.1"
-source = "git+https://github.com/muna-ai/libcorby.git?branch=main#c2506e94f544a5828f5f76e8749fb19885d3b8e2"
+version = "0.0.2"
+source = "git+https://github.com/muna-ai/corby.git?tag=0.0.2#605c41f0b76d3f29b2957e4eefc45e361c3fe535"
+dependencies = [
+ "ureq",
+]
 
 [[package]]
 name = "core-foundation"
@@ -1206,9 +1209,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "muna"
-version = "0.0.44"
+version = "0.0.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfffe4d1a77cd7c9493bdcde87b181b6971401959fcc4db5975fe6748b46034"
+checksum = "5746aafe75cd4831fd945e4990cb8f3966945d57846ee7d4141e2a4b98731abe"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1226,13 +1229,14 @@ dependencies = [
  "sha2",
  "thiserror 2.0.18",
  "tokio",
+ "tracing",
  "ureq",
  "url",
 ]
 
 [[package]]
 name = "muna-server"
-version = "0.0.43"
+version = "0.0.44"
 dependencies = [
  "async-channel",
  "async-trait",

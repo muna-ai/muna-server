@@ -37,7 +37,7 @@ Compile + push all nine (each `@compile` decorator carries its tag):
 for script in openai_chat tools_chat openai_embeddings openai_image \
               batch_sequential batch_static batch_dynamic \
               batch_continuous slow_coldstart; do
-    muna compile --overwrite "$script.py"
+    muna compile "$script.py"
 done
 ```
 
@@ -48,4 +48,6 @@ python openai_chat.py
 ```
 
 The tags are hardcoded as constants in `tests/serving.rs`; recompiling
-in place (`--overwrite`) is all that is needed to update a fake.
+in place is all that is needed to update a fake. muna-rs keeps its own
+prediction cache under `~/.fxn/cache/predictions/`, so delete the fake's
+entry there after recompiling or the tests keep running the old binary.

@@ -43,7 +43,7 @@ image = Image.open(BytesIO(image_response.content))
 def image_model(
     prompt: Annotated[
         str,
-        Parameter.Generic(description="Text description of the desired image.")
+        Annotations.ImagePrompt(description="Text description of the desired image.")
     ],
     *,
     width: Annotated[int, Annotations.ImageWidth(

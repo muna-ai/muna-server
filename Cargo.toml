@@ -1,6 +1,6 @@
 [package]
 name = "muna-server"
-version = "0.0.43"
+version = "0.0.44"
 edition = "2021"
 description = "OpenAI- and Anthropic-compatible Muna inference server."
 license = "Apache-2.0"
@@ -18,13 +18,13 @@ base64 = "0.22.1"
 bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
 clap = { version = "4.6.1", features = ["derive", "env"] }
-corby = { git = "https://github.com/muna-ai/libcorby.git", branch = "main" }
+corby = { git = "https://github.com/muna-ai/corby.git", tag = "0.0.2" }
 dashmap = "6"
 dotenvy = "0.15.7"
 futures-util = "0.3"
 indicatif = "0.18.6"
 libc = "0.2"
-muna = "0.0.44"
+muna = "0.0.45"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

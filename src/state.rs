@@ -13,12 +13,11 @@ use dashmap::DashMap;
 use muna::MunaClient;
 use tokio_util::sync::CancellationToken;
 
-use crate::control::protocol::LeasePolicy;
 use crate::notifications::NotificationCenter;
 use crate::platform::{self, Platform};
 use crate::serving::cache::CacheTracker;
+use crate::serving::corby::CorbyHost;
 use crate::serving::dispatch::Dispatcher;
-use crate::serving::lease::LeaseSupervisor;
 use crate::serving::registry::ModelRegistry;
 use crate::serving::preparation::PreparationTracker;
 use crate::serving::prepared::PreparedModels;
@@ -35,11 +34,6 @@ pub(crate) type KeyStore = Arc<DashMap<String, String>>;
 /// list selects CPU-only execution; nonempty lists select distinct GPU IDs.
 /// Standalone loads may use engine defaults.
 pub(crate) type DeviceStore = Arc<DashMap<String, Vec<u32>>>;
-
-/// Per-tag lease policy delivered by control-plane residency directives.
-/// Read every second by the lease-weight solver; tags without an entry use
-/// the standalone defaults.
-pub(crate) type PolicyStore = Arc<DashMap<String, LeasePolicy>>;
 
 /// Control-plane wiring, present only when the server runs as a fleet node.
 pub(crate) struct NodeContext {
@@ -80,17 +74,13 @@ pub(crate) struct AppState {
     pub cache: CacheTracker,
     /// Per-model prediction dispatcher.
     pub dispatcher: Dispatcher,
-    /// Owns the Corby runtime, started before predictor loading, plus its
-    /// scheduling policy and observability surface.
-    pub lease: Arc<LeaseSupervisor>,
+    /// Owns the Corby scheduler and allocator, installed before predictor
+    /// loading so every engine attaches to them.
+    pub corby: Arc<CorbyHost>,
     /// Per-tag deployment keys from residency directives; see [`KeyStore`].
     pub keys: KeyStore,
     /// Per-tag device assignments; see [`DeviceStore`].
     pub devices: DeviceStore,
-    /// Per-tag lease policy; see [`PolicyStore`].
-    pub policies: PolicyStore,
-    pub scheduling: Arc<DashMap<String, crate::control::protocol::Scheduling>>,
-    pub optimizer_reports: Arc<DashMap<String, crate::serving::optimizer::ControllerReport>>,
     /// In-process wakeups (state transitions -> heartbeat, ...).
     pub notifications: Arc<NotificationCenter>,
     /// Durable completion events, present only on managed nodes.
@@ -144,8 +134,7 @@ impl AppState {
     ) -> Result<Self, String> {
         let keys: KeyStore = Arc::new(DashMap::new());
         let devices: DeviceStore = Arc::new(DashMap::new());
-        let policies: PolicyStore = Arc::new(DashMap::new());
-        let lease = Arc::new(LeaseSupervisor::new()?);
+        let corby = Arc::new(CorbyHost::new()?);
         // Throwaway client purely for the env-derived cache location; it
         // holds no credential and makes no requests.
         let cache_path = MunaClient::new(None, None).cache_path().to_path_buf();
@@ -173,8 +162,6 @@ impl AppState {
                 pinned,
                 notifications.clone(),
                 platform.clone(),
-                Some(lease.clone()),
-                policies.clone(),
                 preparation.clone(),
                 prepared.clone()
             ).with_load_events(load_events.clone()),
@@ -185,12 +172,9 @@ impl AppState {
                 prepared
             ),
             dispatcher: Dispatcher::new(),
-            lease,
+            corby,
             keys,
             devices,
-            policies,
-            scheduling: Arc::new(DashMap::new()),
-            optimizer_reports: Arc::new(DashMap::new()),
             notifications,
             load_events,
             platform,

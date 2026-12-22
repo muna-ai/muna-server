@@ -26,7 +26,6 @@ use serde_json::Value as JsonValue;
 use crate::platform::DeviceMetrics;
 use crate::serving::batch::BatchPlan;
 use crate::serving::cache::{CacheState, CacheTracker};
-use crate::serving::lease::RegistrantStats;
 use crate::serving::registry::{ModelRegistry, ModelState};
 use crate::state::AppState;
 use crate::serving::preparation::{FailureStage, PreparationFailure, PreparationProgress};
@@ -63,8 +62,6 @@ pub(crate) struct NodeStatus {
     /// Unrecoverable node startup failure; reported before exiting nonzero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fatal_error: Option<NodeFailure>,
-    /// True only when all resident managed engines use cooperative Corby scheduling.
-    pub strict_lease_priority: bool,
     /// Free space in MB on the resource-cache volume. Resources are never
     /// deleted, so this only shrinks; the control plane uses it to stop
     /// placing models on a full node.
@@ -143,8 +140,6 @@ impl From<&BatchPlan> for DispatchMode {
 
 #[derive(Serialize)]
 pub(crate) struct ModelStatus {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub scheduling: Option<crate::serving::optimizer::ControllerReport>,
     /// Predictor tag.
     pub tag: String,
     /// Lowercase hex SHA-256 of the deployment key used for this actual state.
@@ -191,25 +186,13 @@ pub(crate) struct ModelStatus {
     /// Estimated VRAM used by this model in MB (measured at load time).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vram_mb: Option<u64>,
-    /// Device-lease scheduling weight (share of contended GPU time relative
-    /// to co-resident models; never a reservation). Present only when the
-    /// model's engine is registered with the host-owned Corby runtime.
-    /// Optional so the control-plane golden-JSON mirror is not broken.
+    /// Objectives Corby holds the model's engine to, read back from the
+    /// scheduler. Absent when the engine has not attached to Corby.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub lease_weight: Option<u32>,
-    /// Actual Corby compute-priority class; independent of relative weights.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lease_dedicated: Option<bool>,
+    pub objectives: Option<Vec<Objective>>,
     /// Model-aware per-request rates from native/protocol observers.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub performance: Vec<crate::serving::performance::PerformanceSummary>,
-    /// Total ns the model's engine has spent holding device-lease turns.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lease_ns_held: Option<u64>,
-    /// Total ns the model's engine has spent waiting for device-lease turns
-    /// -- the co-location contention signal.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub lease_ns_waited: Option<u64>,
     /// p95 admission wait (ms) over the last 5 minutes. Absent below the
     /// telemetry window's sample floor, like every field below.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -260,8 +243,6 @@ pub(crate) enum Residency {
 /// are flat, tag-keyed lists.
 #[derive(Deserialize, Clone)]
 pub(crate) struct ModelDescriptor {
-    #[serde(default)]
-    pub scheduling: Option<Scheduling>,
     /// Predictor tag.
     pub tag: String,
     /// Desired residency.
@@ -286,52 +267,43 @@ pub(crate) struct ModelDescriptor {
     /// loaded engine's triggers an unload and a reload.
     #[serde(default)]
     pub devices: Option<Vec<u32>>,
-    /// Inputs to the node's local lease-weight solver. Absent falls back
-    /// to the standalone defaults (see `serving/lease_weights.rs`).
+    /// Service levels Corby holds the tag's engines to. Mirrored exactly
+    /// every beat: empty clears them.
     #[serde(default)]
-    pub policy: Option<LeasePolicy>,
+    pub objectives: Vec<Objective>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Scheduling {
-    #[serde(default)]
-    pub revision: u64,
-    #[serde(default)]
-    pub mode: SchedulingMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratio: Option<f64>,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// A service level for every session of a model, set by fleet operators.
+/// Mirrors `corby::Objective`; serializes as `{"rate": 30.0}`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum SchedulingMode {
-    #[default]
-    Automatic,
-    Ratio,
+pub(crate) enum Objective {
+    /// Units per second for each session, at least.
+    Rate(f64),
+    /// Seconds from a session's start to its first unit, at most.
+    FirstUnit(f64),
+    /// Seconds from a session's start to its end, at most.
+    Completion(f64),
 }
 
-impl Scheduling {
-    pub fn validate(&self) -> bool {
-        self.revision < i64::MAX as u64 && match self.mode {
-            SchedulingMode::Automatic => self.ratio.is_none(),
-            SchedulingMode::Ratio => self.ratio.is_some_and(|ratio|
-                ratio.is_finite() && (0.01..=100.0).contains(&ratio)),
+impl From<Objective> for corby::Objective {
+    fn from(objective: Objective) -> Self {
+        match objective {
+            Objective::Rate(target)       => Self::Rate(target),
+            Objective::FirstUnit(target)  => Self::FirstUnit(target),
+            Objective::Completion(target) => Self::Completion(target),
         }
     }
 }
 
-/// Slow-moving, per-model lease policy computed by the control plane from
-/// history. The node turns it into device-lease weights every second from
-/// live lease counters.
-#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
-pub(crate) struct LeasePolicy {
-    /// Historical revenue per lease-held GPU-second (USD).
-    pub value_per_gpu_s: f64,
-    #[serde(default)]
-    pub dedicated: bool,
-    /// Floor on the model's share of each contended device, in [0, 1).
-    pub min_share: f64,
+impl From<corby::Objective> for Objective {
+    fn from(objective: corby::Objective) -> Self {
+        match objective {
+            corby::Objective::Rate(target)       => Self::Rate(target),
+            corby::Objective::FirstUnit(target)  => Self::FirstUnit(target),
+            corby::Objective::Completion(target) => Self::Completion(target),
+        }
+    }
 }
 
 /// Control plane's reply to a heartbeat POST -- the declarative goal.
@@ -401,13 +373,6 @@ impl NodeStatus {
             uptime_s: state.start_time.elapsed().as_secs(),
             draining: state.is_draining(),
             fatal_error: None,
-            strict_lease_priority: matches!(&state.mode, crate::state::ServerMode::Managed(_)) &&
-                state.registry.snapshot().iter().all(|(tag, model)| match model {
-                    ModelState::Loading { devices, .. } => devices.as_ref().is_some_and(Vec::is_empty),
-                    ModelState::Ready(model) => model.devices.as_ref()
-                        .is_some_and(|ids| ids.is_empty() || state.lease.supports(tag, ids)),
-                    ModelState::Failed { .. } => true,
-                }),
             disk_free_mb: disk.map(|(free, _)| free),
             disk_total_mb: disk.map(|(_, total)| total),
             compute_architecture: state.compute_architecture.clone(),
@@ -415,31 +380,21 @@ impl NodeStatus {
             models: collect_model_status(
                 &state.registry,
                 &state.cache,
-                &collect_lease_stats(state)
-            ).into_iter().map(|mut model| {
-                model.scheduling = state.optimizer_reports.get(&model.tag).map(|entry| entry.clone());
-                model
-            }).collect(),
+                &collect_objectives(state)
+            ),
         }
     }
 }
 
-/// Fold per-registrant lease counters into a per-label view. A TP engine
-/// registers one atomic group; expanded counters sum across devices. Weights
-/// are solved per device, so the reported weight is the smallest: the
-/// rank that bounds the engine's lockstep progress.
-fn collect_lease_stats(state: &AppState) -> HashMap<String, RegistrantStats> {
-    let mut by_label: HashMap<String, RegistrantStats> = HashMap::new();
-    for stats in state.lease.stats() {
+/// Objectives in effect per Corby label. Every client under a label shares
+/// the label's objectives, so the first one is representative.
+fn collect_objectives(state: &AppState) -> HashMap<String, Vec<Objective>> {
+    let mut by_label = HashMap::new();
+    for client in state.corby.clients() {
+        let Some(label) = client.label else { continue; };
         by_label
-            .entry(stats.label.clone())
-            .and_modify(|entry| {
-                entry.weight = entry.weight.min(stats.weight);
-                entry.ns_held += stats.ns_held;
-                entry.ns_waited += stats.ns_waited;
-                entry.yields += stats.yields;
-            })
-            .or_insert(stats);
+            .entry(label)
+            .or_insert_with(|| client.objectives.into_iter().map(Objective::from).collect());
     }
     by_label
 }
@@ -451,23 +406,21 @@ fn collect_lease_stats(state: &AppState) -> HashMap<String, RegistrantStats> {
 fn collect_model_status(
     registry: &ModelRegistry,
     cache: &CacheTracker,
-    lease: &HashMap<String, RegistrantStats>
+    objectives: &HashMap<String, Vec<Objective>>
 ) -> Vec<ModelStatus> {
     let mut statuses: Vec<ModelStatus> = registry
         .snapshot()
         .into_iter()
         .map(|(tag, state)| match state {
             ModelState::Loading { devices, key_hash, .. } => ModelStatus {
-                scheduling: None,
                 device_ids: devices,
                 key_hash,
                 ..empty_status(tag, ModelLifecycle::Loading, None)
             },
             ModelState::Ready(model) => {
-                let lease = lease.get(&tag);
                 let telemetry = model.stats.telemetry.summarize().unwrap_or_default();
                 ModelStatus {
-                    scheduling: None,
+                    objectives: objectives.get(&tag).cloned(),
                     tag,
                     key_hash: model.key_hash.clone(),
                     state: if model.execution.is_retired() { ModelLifecycle::Loading } else { ModelLifecycle::Ready },
@@ -484,11 +437,7 @@ fn collect_model_status(
                     load_time_ms: model.stats.load_time_ms(),
                     download_time_ns: Some(model.stats.download_time_ns()),
                     vram_mb: model.stats.vram_mb(),
-                    lease_weight: lease.map(|stats| stats.weight),
-                    lease_dedicated: model.lease.as_ref().map(|lease| lease.dedicated),
                     performance: model.stats.performance.summarize(),
-                    lease_ns_held: lease.map(|stats| stats.ns_held),
-                    lease_ns_waited: lease.map(|stats| stats.ns_waited),
                     queue_wait_ms_p95: telemetry.queue_wait_ms_p95,
                     latency_ms_p95: telemetry.latency_ms_p95,
                     first_output_ms_p50: telemetry.first_output_ms_p50,
@@ -500,7 +449,6 @@ fn collect_model_status(
                 }
             },
             ModelState::Failed { error, key_hash, .. } => ModelStatus {
-                scheduling: None,
                 key_hash,
                 ..empty_status(tag, ModelLifecycle::Failed, Some(error))
             }
@@ -566,7 +514,6 @@ fn empty_status(
     error: Option<String>
 ) -> ModelStatus {
     ModelStatus {
-        scheduling: None,
         tag,
         key_hash: None,
         state,
@@ -583,11 +530,8 @@ fn empty_status(
         load_time_ms: 0.0,
         download_time_ns: None,
         vram_mb: None,
-        lease_weight: None,
-        lease_dedicated: None,
+        objectives: None,
         performance: Vec::new(),
-        lease_ns_held: None,
-        lease_ns_waited: None,
         queue_wait_ms_p95: None,
         latency_ms_p95: None,
         first_output_ms_p50: None,
@@ -610,13 +554,24 @@ mod tests {
         use crate::serving::preparation::{ModelRequirements, PreparationStage};
         let mut status = empty_status("@a/model".into(), ModelLifecycle::Caching, None);
         status.requirements = Some(ModelRequirements { gpu_count: 2, bin_bytes: Some(123456) });
-        apply_preparation(&mut status, Some(PreparationProgress {
-            stage: PreparationStage::Waiting, resources_completed: 1, resources_total: Some(2),
-            bytes_available: 100, bytes_total: Some(1000), active_resources: vec![],
-        }), Some(PreparationFailure {
-            stage: FailureStage::Download, code: "insufficient_disk".into(),
-            message: "Waiting for sufficient disk space.".into(), retrying: true,
-        }), false);
+        apply_preparation(
+            &mut status,
+            Some(PreparationProgress {
+                stage: PreparationStage::Waiting,
+                resources_completed: 1,
+                resources_total: Some(2),
+                bytes_available: 100,
+                bytes_total: Some(1000),
+                active_resources: vec![],
+            }),
+            Some(PreparationFailure {
+                stage: FailureStage::Download,
+                code: "insufficient_disk".into(),
+                message: "Waiting for sufficient disk space.".into(),
+                retrying: true,
+            }),
+            false
+        );
         let wire = serde_json::to_value(status).unwrap();
         assert_eq!(wire["requirements"], json!({ "gpu_count": 2, "bin_bytes": 123456 }));
         assert_eq!(wire["preparation"]["stage"], "waiting");
@@ -655,7 +610,7 @@ mod tests {
     /// The node's half of `control-plane/tests/protocol.rs`: the same
     /// descriptor JSON the plane's golden test emits must parse here.
     #[test]
-    fn descriptor_devices_and_policy_parse() {
+    fn descriptor_devices_and_objectives_parse() {
         let response: HeartbeatResponse = serde_json::from_value(json!({
             "models": [
                 {
@@ -663,7 +618,9 @@ mod tests {
                     "residency": "process",
                     "key": "muna_sk_qwen",
                     "devices": [2, 3],
-                    "policy": { "value_per_gpu_s": 0.0042, "min_share": 0.05 }
+                    "objectives": [
+                        { "rate": 30.0 }
+                    ]
                 },
                 { "tag": "@muna/nomic-embed-text", "residency": "disk" }
             ],
@@ -671,12 +628,9 @@ mod tests {
         })).unwrap();
         let process = &response.models[0];
         assert_eq!(process.devices, Some(vec![2, 3]));
-        assert_eq!(
-            process.policy,
-            Some(LeasePolicy { dedicated: false, value_per_gpu_s: 0.0042, min_share: 0.05 })
-        );
+        assert_eq!(process.objectives, vec![Objective::Rate(30.0)]);
         assert_eq!(response.models[1].devices, None);
-        assert_eq!(response.models[1].policy, None);
+        assert!(response.models[1].objectives.is_empty());
     }
 
     /// `device_ids` and `build` serialize as the plane's golden sample
@@ -684,7 +638,6 @@ mod tests {
     #[test]
     fn status_device_ids_and_build_serialize() {
         let loading = ModelStatus {
-            scheduling: None,
             device_ids: Some(vec![6]),
             ..empty_status("@muna/gemma-4-26b".to_string(), ModelLifecycle::Loading, None)
         };
@@ -698,7 +651,6 @@ mod tests {
             "device_ids": [6]
         }));
         let ready = ModelStatus {
-            scheduling: None,
             build: Some("9f2c41aa".to_string()),
             ..empty_status("@muna/x".to_string(), ModelLifecycle::Ready, None)
         };

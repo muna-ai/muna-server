@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -23,6 +23,7 @@ use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use super::error::{AppError, Json};
+use crate::serving::performance::NativeStreamProgress;
 use crate::serving::predict;
 use crate::serving::stats::{StreamKind, StreamMeter};
 use crate::state::AppState;
@@ -139,7 +140,11 @@ pub(crate) async fn predictions(
     state.check_in_if_due(&tag).await;
     state.mark_model_loaded(tag.clone()).await;
     if req.stream {
-        stream_prediction(state, tag, model, inputs, acceleration, encoding).await
+        let request_id = headers.get("x-request-id")
+            .and_then(|header| header.to_str().ok())
+            .and_then(|id| uuid::Uuid::parse_str(id).ok())
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        stream_prediction(state, tag, model, inputs, acceleration, encoding, request_id).await
     } else {
         // The control plane sends native values, not an OpenAI response. Use
         // the signature adapter's duration before the dispatcher consumes them.
@@ -184,6 +189,42 @@ pub(crate) async fn predictions(
     }
 }
 
+struct PredictionStreamLog {
+    request_id: uuid::Uuid,
+    node_id: Option<String>,
+    tag: String,
+    started: Instant,
+    admitted: Instant,
+    native: Arc<Mutex<NativeStreamProgress>>,
+    frames_yielded: usize,
+    reached_eof: bool,
+    failure: Option<&'static str>,
+}
+
+impl Drop for PredictionStreamLog {
+    fn drop(&mut self) {
+        if self.reached_eof && self.failure.is_none() {
+            return;
+        }
+        let native = self.native.lock().unwrap();
+        tracing::warn!(
+            request_id = %self.request_id,
+            node_id = self.node_id.as_deref(),
+            model = %self.tag,
+            completion_id = native.completion_id.as_deref(),
+            stage = self.failure.unwrap_or("response_body_dropped"),
+            native_outcome = ?native.outcome,
+            response_body_dropped = !self.reached_eof,
+            admission_wait_ms = self.admitted.duration_since(self.started).as_millis() as u64,
+            first_native_frame_ms = native.first_frame.map(|at| at.duration_since(self.admitted).as_millis() as u64),
+            last_native_frame_age_ms = native.last_frame.map(|at| at.elapsed().as_millis() as u64),
+            frames_yielded = self.frames_yielded,
+            elapsed_ms = self.started.elapsed().as_millis() as u64,
+            "node prediction stream ended early"
+        );
+    }
+}
+
 async fn stream_prediction(
     state: Arc<AppState>,
     tag: String,
@@ -191,22 +232,35 @@ async fn stream_prediction(
     inputs: HashMap<String, Value>,
     acceleration: Acceleration,
     encoding: ImageEncoding,
+    request_id: uuid::Uuid,
 ) -> Result<Response, AppError> {
     // Streams bypass batching (per-request token streams cannot merge);
     // sequential models still hold their guard for the whole stream: it
     // rides with the pump onto the blocking thread and is released once
     // the native stream is dropped. Time spent acquiring the guard is this
     // surface's admission wait.
-    let admitted = std::time::Instant::now();
+    let started = Instant::now();
     let _admission = model.admit().await?;
     let guard = state.dispatcher.acquire(&tag, &model).await;
-    // Raw frames are opaque, so only time to the first frame is kept; the
-    // meter records its sample when the stream state drops.
-    let meter = StreamMeter::new(model.stats.clone(), StreamKind::Raw, admitted.elapsed());
+    let admitted = Instant::now();
+    let meter = StreamMeter::new(model.stats.clone(), StreamKind::Raw, admitted.duration_since(started));
+    let progress = Arc::new(Mutex::new(NativeStreamProgress::default()));
+    let log = PredictionStreamLog {
+        request_id,
+        node_id: state.mode.node().map(|node| node.node_id.clone()),
+        tag: tag.clone(),
+        started,
+        admitted,
+        native: progress.clone(),
+        frames_yielded: 0,
+        reached_eof: false,
+        failure: None,
+    };
     let muna = model.muna.clone();
     let stream_tag = tag.clone();
     let devices = model.device_handles()?;
     let rx = predict::stream_model(model.clone(), guard, move |observation| async move {
+        let observation = observation.track_stream(progress);
         let predictions = muna.predictions
             .stream(
                 &stream_tag,
@@ -219,23 +273,36 @@ async fn stream_prediction(
         Ok(observation.wrap(predictions))
     });
     let event_stream = futures_util::stream::unfold(
-        (rx, tag, meter, encoding),
-        |(mut rx, tag, mut meter, encoding)| async move {
-            let result = rx.recv().await?;
+        (rx, meter, encoding, log),
+        |(mut rx, mut meter, encoding, mut log)| async move {
+            let Some(result) = rx.recv().await else {
+                log.reached_eof = true;
+                drop(log);
+                return None;
+            };
             let remote = match result {
                 Ok(prediction) => {
                     meter.on_output(true);
-                    to_remote_prediction(prediction, &encoding)
-                        .unwrap_or_else(|e| error_prediction(&tag, &e.to_string()))
+                    if prediction.error.is_some() {
+                        log.failure.get_or_insert("native_prediction_error");
+                    }
+                    to_remote_prediction(prediction, &encoding).unwrap_or_else(|error| {
+                        log.failure.get_or_insert("encode_prediction");
+                        error_prediction(&log.tag, &error.to_string())
+                    })
                 }
-                Err(e) => {
-                    tracing::warn!("muna prediction stream error: {e}");
-                    error_prediction(&tag, &e.to_string())
+                Err(error) => {
+                    log.failure.get_or_insert("native_stream_error");
+                    error_prediction(&log.tag, &error.to_string())
                 }
             };
-            let data = serde_json::to_string(&remote).unwrap_or_default();
+            let data = serde_json::to_string(&remote).unwrap_or_else(|_| {
+                log.failure.get_or_insert("serialize_frame");
+                String::new()
+            });
             let event = Event::default().event("prediction").data(data);
-            Some((Ok::<Event, Infallible>(event), (rx, tag, meter, encoding)))
+            log.frames_yielded += 1;
+            Some((Ok::<Event, Infallible>(event), (rx, meter, encoding, log)))
         },
     );
     Ok(Sse::new(event_stream).into_response())
@@ -526,6 +593,43 @@ fn create_prediction_id() -> String {
 #[cfg(test)]
 mod image_transport_tests {
     use super::*;
+
+    #[test]
+    fn dropped_prediction_stream_logs_request_id_and_native_progress() {
+        static OUTPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(|| tracing_subscriber::fmt::MakeWriter::make_writer(&OUTPUT))
+            .finish();
+        let request_id = uuid::Uuid::new_v4();
+        let now = Instant::now();
+        let log = |reached_eof| PredictionStreamLog {
+            request_id,
+            node_id: Some("test-node".into()),
+            tag: "@test/model".into(),
+            started: now,
+            admitted: now,
+            native: Arc::new(Mutex::new(NativeStreamProgress {
+                first_frame: Some(now),
+                last_frame: Some(now),
+                ..NativeStreamProgress::default()
+            })),
+            frames_yielded: 1,
+            reached_eof,
+            failure: None,
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            drop(log(true));
+            drop(log(false));
+        });
+        let output = OUTPUT.lock().unwrap();
+        let output = std::str::from_utf8(&output).unwrap();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(output.contains(&format!("request_id={request_id}")), "{output}");
+        assert!(output.contains(r#"stage="response_body_dropped""#), "{output}");
+        assert!(output.contains("frames_yielded=1"), "{output}");
+        assert!(output.contains("last_native_frame_age_ms="), "{output}");
+    }
 
     fn image() -> muna::types::Image {
         muna::types::Image {

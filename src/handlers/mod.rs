@@ -94,7 +94,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_route_needs_no_assignment_header_and_never_loads_managed_models() {
-        let _serial = crate::serving::lease::RUNTIME_TEST_LOCK.lock().unwrap();
+        let _serial = crate::serving::corby::RUNTIME_TEST_LOCK.lock().unwrap();
         let state = Arc::new(AppState::new(None, ServerMode::Managed(NodeContext {
             node_id: "test-node".into(),
             control_plane_url: "http://127.0.0.1:1".into(),
@@ -134,12 +134,12 @@ mod tests {
         assert_eq!(removed.status(), StatusCode::NOT_FOUND);
         server.abort();
         let _ = server.await;
-        state.lease.shutdown().unwrap();
+        state.corby.shutdown().unwrap();
     }
 
     #[tokio::test]
     async fn standalone_keeps_compatibility_routes() {
-        let _serial = crate::serving::lease::RUNTIME_TEST_LOCK.lock().unwrap();
+        let _serial = crate::serving::corby::RUNTIME_TEST_LOCK.lock().unwrap();
         let state = Arc::new(AppState::new(None, ServerMode::Standalone).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -155,6 +155,6 @@ mod tests {
         assert_eq!(client.get(format!("{base}/v1/models")).send().await.unwrap().status(), StatusCode::OK);
         server.abort();
         let _ = server.await;
-        state.lease.shutdown().unwrap();
+        state.corby.shutdown().unwrap();
     }
 }

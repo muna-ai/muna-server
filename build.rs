@@ -17,6 +17,16 @@ fn run(command: &mut Command) {
 
 fn main() {
     println!("cargo:rerun-if-changed=native");
+    println!("cargo:rerun-if-changed=build.rs");
+    // Linux nodes load libcorby.so.2 and libFunction.so from /usr/local/lib
+    // (see the plane's bootstrap); macOS is development only, so point at
+    // the build copies.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        for library in ["DEP_CORBY_LIBRARY", "DEP_FUNCTION_LIB_PATH"] {
+            let library = PathBuf::from(env::var_os(library).unwrap());
+            println!("cargo:rustc-link-arg=-Wl,-rpath,{}", library.parent().unwrap().display());
+        }
+    }
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
         return;
     }

@@ -178,65 +178,18 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
         if !state.registry.unload(&descriptor.tag).await { return; }
         state.cache.forget(&descriptor.tag);
     }
-    state.lease.retain_reservations(|tag| state.registry.devices(tag).is_some());
-    let mut rejected = std::collections::HashSet::new();
-    for descriptor in &reconcile.models {
-        if !matches!(descriptor.residency, Residency::Process) || !state.registry.serves(&descriptor.tag) {
-            continue;
-        }
-        let Some(devices) = descriptor.devices.as_deref().filter(|ids| !ids.is_empty() && valid_devices(Some(ids))) else { continue; };
-        let dedicated = descriptor.policy.is_some_and(|policy| policy.dedicated);
-        let current = state.registry.devices(&descriptor.tag);
-        let resident = current.is_some();
-        // Retire a moved assignment first; its old reservation cannot be
-        // replaced until native work and the old engine have drained.
-        if current.as_ref().is_some_and(|ids| ids.as_deref() != Some(devices)) {
-            continue;
-        }
-        // Validate existing peers before loading the dedicated owner. Unknown
-        // loading engines are not evidence of cooperative lease support.
-        let incompatible_peer = dedicated && state.registry.snapshot().iter().any(|(tag, model)| {
-            if tag == &descriptor.tag { return false; }
-            match model {
-                crate::serving::registry::ModelState::Loading { devices: Some(ids), .. } => ids.iter().any(|id| devices.contains(id)),
-                crate::serving::registry::ModelState::Ready(model) => model.devices.as_ref().is_some_and(|ids|
-                    ids.iter().any(|id| devices.contains(id)) && !state.lease.supports(tag, ids)),
-                _ => false,
-            }
-        });
-        // Unverified new engines must not warm up on a live dedicated GPU.
-        // Preload shared peers before admitting its dedicated owner.
-        if incompatible_peer || (!dedicated && !resident && state.lease.protected(devices)) ||
-            (dedicated && !state.lease.reserve_dedicated(&descriptor.tag, devices)) {
-            tracing::error!(tag = %descriptor.tag, "process goal rejected: dedicated reservation or unsupported lease peer");
-            rejected.insert(descriptor.tag.clone());
-        }
-    }
-    // Recheck after all dedicated reservations are known; descriptor order
-    // must not admit an unverified new shared engine in the same heartbeat.
-    for descriptor in &reconcile.models {
-        if matches!(descriptor.residency, Residency::Process) &&
-            !descriptor.policy.is_some_and(|policy| policy.dedicated) &&
-            state.registry.devices(&descriptor.tag).is_none() &&
-            descriptor.devices.as_ref().is_some_and(|ids| state.lease.protected(ids)) {
-            rejected.insert(descriptor.tag.clone());
-        }
-    }
-    // Store download credentials and device assignments BEFORE acting on
-    // residency: the registry loader and cache downloader read them when
-    // the directives below trigger a load. Devices and policy mirror the
-    // descriptor exactly (absent clears), since both are per-beat goals.
+    // Store download credentials, device assignments and objectives BEFORE
+    // acting on residency: the registry loader and cache downloader read
+    // them when the directives below trigger a load, and Corby applies
+    // objectives to engines as they attach. All three mirror the descriptor
+    // exactly (absent clears), since they are per-beat goals.
     for descriptor in &reconcile.models {
         let tag = &descriptor.tag;
-        if let Some(setting) = &descriptor.scheduling {
-            if setting.validate() {
-                state.scheduling.entry(tag.clone()).and_modify(|current| {
-                    if setting.revision > current.revision { *current = setting.clone(); }
-                }).or_insert_with(|| setting.clone());
-            } else {
-                tracing::warn!(%tag, "ignoring invalid scheduling descriptor");
-            }
-        }
+        let objectives: Vec<corby::Objective> = match descriptor.residency {
+            Residency::None => Vec::new(),
+            _ => descriptor.objectives.iter().copied().map(Into::into).collect(),
+        };
+        state.corby.set_objectives(tag, &objectives);
         if let Some(key) = &descriptor.key {
             state.keys.insert(tag.clone(), key.clone());
         } else {
@@ -247,28 +200,12 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
         } else {
             state.devices.remove(tag);
         }
-        if let Some(policy) = descriptor.policy {
-            state.policies.insert(tag.clone(), policy);
-        } else {
-            state.policies.remove(tag);
-        }
     }
     for descriptor in urgent_first(&reconcile.models) {
         if state.shutdown.is_cancelled() || state.is_draining() {
             return;
         }
         let tag = &descriptor.tag;
-        if rejected.contains(tag) {
-            continue;
-        }
-        if let Some(model) = state.registry.ready(tag) {
-            let dedicated = descriptor.policy.is_some_and(|policy| policy.dedicated);
-            if model.lease.as_ref().is_some_and(|lease| lease.dedicated != dedicated) {
-                state.dispatcher.remove(tag);
-                state.registry.unload(tag).await;
-                continue;
-            }
-        }
         if matches!(descriptor.residency, Residency::Process) && !valid_devices(descriptor.devices.as_deref()) {
             tracing::error!(tag = %tag, "process goal requires an explicit device list with distinct valid GPU IDs (empty for CPU)");
             state.dispatcher.remove(tag);
@@ -330,7 +267,6 @@ async fn apply(state: &Arc<AppState>, reconcile: HeartbeatResponse) {
                 state.cache.forget(tag);
                 state.keys.remove(tag);
                 state.devices.remove(tag);
-                state.policies.remove(tag);
             }
         }
     }
@@ -352,10 +288,8 @@ pub(crate) async fn retire_all(state: &Arc<AppState>) {
         if state.registry.unload(tag).await {
             state.keys.remove(tag);
             state.devices.remove(tag);
-            state.policies.remove(tag);
         }
     })).await;
-    state.lease.retain_reservations(|tag| state.registry.devices(tag).is_some());
 }
 
 fn valid_devices(devices: Option<&[u32]>) -> bool {
@@ -392,20 +326,19 @@ mod tests {
 
     fn descriptor(tag: &str, residency: Residency) -> ModelDescriptor {
         ModelDescriptor {
-            scheduling: None,
             tag: tag.to_string(),
             residency,
             inference_pending: false,
             deployment_pending: false,
             key: None,
             devices: None,
-            policy: None
+            objectives: Vec::new()
         }
     }
 
     #[tokio::test]
     async fn empty_goals_are_noop_and_wildcards_only_allow_retirement() {
-        let _serial = crate::serving::lease::RUNTIME_TEST_LOCK.lock().unwrap();
+        let _serial = crate::serving::corby::RUNTIME_TEST_LOCK.lock().unwrap();
         let state = Arc::new(AppState::new(None, crate::state::ServerMode::Standalone).unwrap());
         state.keys.insert("@test/local".into(), "key".into());
         apply(&state, HeartbeatResponse::default()).await;
@@ -422,7 +355,7 @@ mod tests {
         process.devices = Some(vec![]);
         apply(&state, HeartbeatResponse { models: vec![process], ..Default::default() }).await;
         assert!(state.registry.snapshot().is_empty());
-        state.lease.shutdown().unwrap();
+        state.corby.shutdown().unwrap();
     }
 
     #[test]
@@ -468,14 +401,14 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_cannot_be_undrained_by_a_pending_goal_response() {
-        let _serial = crate::serving::lease::RUNTIME_TEST_LOCK.lock().unwrap();
+        let _serial = crate::serving::corby::RUNTIME_TEST_LOCK.lock().unwrap();
         let state = Arc::new(AppState::new(None, crate::state::ServerMode::Standalone).unwrap());
         state.set_draining(true);
         state.shutdown.cancel();
         apply(&state, HeartbeatResponse { drain: false, ..Default::default() }).await;
         assert!(state.is_draining());
         assert!(state.registry.snapshot().is_empty());
-        state.lease.shutdown().unwrap();
+        state.corby.shutdown().unwrap();
     }
 
 }

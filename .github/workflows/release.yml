@@ -14,6 +14,7 @@ jobs:
     env:
       TARGET: x86_64-unknown-linux-gnu
       ASSET: muna-server-x86_64-unknown-linux-gnu
+      CORBY_ASSET: libcorby-x86_64-unknown-linux-gnu.so
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -41,7 +42,16 @@ jobs:
           cp "target/$TARGET/release/muna-server" "dist/$ASSET"
           chmod +x "dist/$ASSET"
 
+      - name: Stage Corby library
+        run: |
+          version="$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "corby") | .version')"
+          marker="$(grep -lx "$version" target/$TARGET/release/build/corby-*/out/.corby-version | head -n 1)"
+          test -n "$marker"
+          library="$(dirname "$marker")/libcorby.so.2"
+          readelf -d "$library" | grep -F "[libcorby.so.2]"
+          cp "$library" "dist/$CORBY_ASSET"
+
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${{ github.event.release.tag_name }}" "dist/$ASSET" --clobber
+        run: gh release upload "${{ github.event.release.tag_name }}" "dist/$ASSET" "dist/$CORBY_ASSET" --clobber

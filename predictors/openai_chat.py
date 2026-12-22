@@ -49,10 +49,10 @@ from typing import Annotated, Iterator
     ]
 )
 def chat_model(
-    messages: Annotated[
-        list[Message],
-        Parameter.Generic(description="Messages comprising the chat conversation so far.")
-    ],
+    messages: Annotated[list[Message], Annotations.ChatMessages(
+        description="Messages comprising the chat conversation so far.",
+        context_length=4_096
+    )],
     *,
     temperature: Annotated[float, Annotations.Temperature(
         description="Sampling temperature.",
