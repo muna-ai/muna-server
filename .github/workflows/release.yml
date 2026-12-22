@@ -34,7 +34,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release --locked --target "$TARGET"
+        run: cargo build --release --locked --target "$TARGET" --message-format=json-render-diagnostics > build.json
 
       - name: Stage artifact
         run: |
@@ -42,12 +42,13 @@ jobs:
           cp "target/$TARGET/release/muna-server" "dist/$ASSET"
           chmod +x "dist/$ASSET"
 
+      # Cargo's build-directory layout changes across releases, so locate the
+      # library corby's build script linked through cargo's own build report.
       - name: Stage Corby library
         run: |
-          version="$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "corby") | .version')"
-          marker="$(grep -lx "$version" target/$TARGET/release/build/corby-*/out/.corby-version | head -n 1)"
-          test -n "$marker"
-          library="$(dirname "$marker")/libcorby.so.2"
+          out_dir="$(jq -r 'select(.reason == "build-script-executed" and (.package_id | test("#corby@|^corby "))) | .out_dir' build.json | head -n 1)"
+          test -n "$out_dir"
+          library="$out_dir/libcorby.so.2"
           readelf -d "$library" | grep -F "[libcorby.so.2]"
           cp "$library" "dist/$CORBY_ASSET"
 
